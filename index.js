@@ -41,6 +41,7 @@ const {
 const { UringFileHandle } = require('./lib/file_handle');
 const {
   readFile,
+  readFiles,
   readAt,
   readBatchAt,
   readv,
@@ -48,6 +49,7 @@ const {
 } = require('./lib/ops_read');
 const {
   writeFile,
+  writeFiles,
   appendFile,
   copyFile,
   writev,
@@ -77,6 +79,8 @@ module.exports = {
   writev,
   fallocate,
   fadvise,
+  readFiles,
+  writeFiles,
   FALLOC_FL_KEEP_SIZE,
   FALLOC_FL_PUNCH_HOLE,
   FALLOC_FL_COLLAPSE_RANGE,

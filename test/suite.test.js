@@ -3698,4 +3698,127 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
       }
     }
   });
+
+  test('34. Sharded Multi-Ring Reactor, Microtask Auto-Batching, and readFiles/writeFiles Batch Slab APIs', async () => {
+    const batchDir = path.join(tmpDir, 'sharded-batch-34');
+    await uringFs.mkdir(batchDir, { recursive: true });
+
+    // A. Auto-batched writeFile & readFile bursts (>= 4 files) with 0B, 4KB, 65536B, and 150KB (>64KB fallback)
+    const sizes = [0, 4096, 65536, 150 * 1024, 17, 8192];
+    const burstFiles = sizes.map((_, idx) => path.join(batchDir, `burst_${idx}.bin`));
+    const burstPayloads = sizes.map((sz, idx) => Buffer.alloc(sz, 0x41 + idx));
+    await Promise.all(burstFiles.map((f, idx) => uringFs.writeFile(f, burstPayloads[idx])));
+
+    const readBuffers = await Promise.all(burstFiles.map((f) => uringFs.readFile(f)));
+    for (let i = 0; i < sizes.length; i++) {
+      assert.equal(readBuffers[i].length, sizes[i]);
+      assert.equal(Buffer.compare(readBuffers[i], burstPayloads[i]), 0);
+    }
+
+    // Auto-batched utf8 reads
+    const utf8Files = Array.from({ length: 6 }, (_, i) => path.join(batchDir, `utf8_${i}.txt`));
+    await Promise.all(utf8Files.map((f, i) => uringFs.writeFile(f, `text-${i}`)));
+    const utf8Read = await Promise.all(utf8Files.map((f) => uringFs.readFile(f, 'utf8')));
+    assert.deepEqual(utf8Read, utf8Files.map((_, i) => `text-${i}`));
+
+    // B. Mixed success + ENOENT / EISDIR inside a 10-file Promise.allSettled burst
+    const missingBatch = path.join(batchDir, 'missing_in_batch.txt');
+    const settledReads = await Promise.allSettled([
+      ...utf8Files.map((f) => uringFs.readFile(f, 'utf8')),
+      uringFs.readFile(missingBatch),
+      uringFs.readFile(batchDir),
+      uringFs.readFile(utf8Files[0]),
+      uringFs.readFile(utf8Files[1]),
+    ]);
+    assert.equal(settledReads[0].status, 'fulfilled');
+    assert.equal(settledReads[0].value, 'text-0');
+    assert.equal(settledReads[6].status, 'rejected');
+    assert.equal(settledReads[6].reason.code, 'ENOENT');
+    assert.equal(settledReads[6].reason.path, missingBatch);
+    assert.match(settledReads[6].reason.stack, /\n\s+at /);
+    assert.equal(settledReads[7].status, 'rejected');
+    assert.equal(settledReads[7].reason.code, 'EISDIR');
+    assert.equal(settledReads[8].status, 'fulfilled');
+
+    const settledWrites = await Promise.allSettled([
+      uringFs.writeFile(path.join(batchDir, 'w_ok_0.txt'), 'ok0'),
+      uringFs.writeFile(path.join(batchDir, 'w_ok_1.txt'), Buffer.from('ok1')),
+      uringFs.writeFile(batchDir, 'cannot-write-dir'),
+      uringFs.writeFile(path.join(batchDir, 'w_ok_2.txt'), 'ok2'),
+      uringFs.writeFile(path.join(batchDir, 'w_ok_3.txt'), 'ok3'),
+    ]);
+    assert.equal(settledWrites[0].status, 'fulfilled');
+    assert.equal(settledWrites[2].status, 'rejected');
+    assert.equal(settledWrites[2].reason.code, 'EISDIR');
+    assert.equal(settledWrites[3].status, 'fulfilled');
+
+    // C. Public readFiles & writeFiles APIs (Buffer, utf8, tuples, objects, empty, errors, fallbacks)
+    const pubFiles = Array.from({ length: 8 }, (_, i) => path.join(batchDir, `pub_${i}.txt`));
+    await uringFs.writeFiles(pubFiles.map((f, i) => [f, `pub-${i}`]));
+    const pubReadUtf8 = await uringFs.readFiles(pubFiles, 'utf8');
+    assert.deepEqual(pubReadUtf8, pubFiles.map((_, i) => `pub-${i}`));
+
+    await uringFs.writeFiles(
+      pubFiles.map((f, i) => ({ path: f, data: new Uint8Array(Buffer.from(`u8-${i}`)) })),
+      { encoding: 'utf8', flush: true }
+    );
+    const pubReadBuf = await uringFs.readFiles(pubFiles);
+    assert.deepEqual(pubReadBuf.map((b) => b.toString('utf8')), pubFiles.map((_, i) => `u8-${i}`));
+
+    // writeFiles with non-utf8 string encoding
+    const latinFiles = [path.join(batchDir, 'latin_0.bin'), path.join(batchDir, 'latin_1.bin')];
+    await uringFs.writeFiles(latinFiles.map((f) => [f, 'abc']), 'latin1');
+    assert.deepEqual((await uringFs.readFiles(latinFiles, 'latin1')), ['abc', 'abc']);
+
+    // Empty arrays & validation errors
+    assert.deepEqual(await uringFs.readFiles([]), []);
+    await uringFs.writeFiles([]);
+    await assert.rejects(() => uringFs.readFiles('not-array'), { code: 'ERR_INVALID_ARG_TYPE' });
+    await assert.rejects(() => uringFs.writeFiles('not-array'), { code: 'ERR_INVALID_ARG_TYPE' });
+    await assert.rejects(() => uringFs.writeFiles([123]), { code: 'ERR_INVALID_ARG_TYPE' });
+
+    const preAborted = AbortSignal.abort();
+    await assert.rejects(() => uringFs.readFiles(pubFiles, { signal: preAborted }), { code: 'ABORT_ERR' });
+    await assert.rejects(() => uringFs.writeFiles([[pubFiles[0], 'x']], { signal: preAborted }), { code: 'ABORT_ERR' });
+    const liveSignal = new AbortController().signal;
+    await uringFs.writeFiles([[pubFiles[0], 'live-sig']], { signal: liveSignal });
+    assert.deepEqual(await uringFs.readFiles([pubFiles[0]], { encoding: 'utf8', signal: liveSignal }), ['live-sig']);
+    await uringFs.writeFiles([[pubFiles[0], 'u8-0']]);
+
+    // Error propagation in readFiles & writeFiles
+    await assert.rejects(() => uringFs.readFiles([pubFiles[0], missingBatch]), { code: 'ENOENT' });
+    await assert.rejects(() => uringFs.writeFiles([[pubFiles[0], 'x'], [batchDir, 'y']]), { code: 'EISDIR' });
+
+    // Fallback modes ('fs', 'worker')
+    const fsReadBatch = await uringFs.readFiles(pubFiles.slice(0, 2), { encoding: 'utf8', fallback: 'fs' });
+    assert.deepEqual(fsReadBatch, ['x', 'u8-1']);
+    await uringFs.writeFiles([[pubFiles[0], 'fs-w']], { fallback: 'fs' });
+    assert.equal(await uringFs.readFile(pubFiles[0], 'utf8'), 'fs-w');
+    await uringFs.writeFiles([[pubFiles[1], 'wk-w']], { fallback: 'worker' });
+    assert.deepEqual(await uringFs.readFiles([pubFiles[1]], { encoding: 'utf8', fallback: 'worker' }), ['wk-w']);
+    await uringFs.closeFallbackWorkers();
+
+    // Batch promise rejection propagation in auto-batcher
+    const { getNative } = require('../lib/backend');
+    const native = getNative();
+    if (native && typeof native.readFilesBatch === 'function' && native.isShardPoolAvailable()) {
+      const origReadBatch = native.readFilesBatch;
+      const origWriteBatch = native.writeFilesBatch;
+      native.readFilesBatch = () => Promise.reject(new Error('injected batch read failure'));
+      native.writeFilesBatch = () => Promise.reject(new Error('injected batch write failure'));
+      try {
+        await assert.rejects(
+          () => Promise.all(pubFiles.slice(0, 4).map((f) => uringFs.readFile(f))),
+          { message: 'injected batch read failure' }
+        );
+        await assert.rejects(
+          () => Promise.all(pubFiles.slice(0, 4).map((f) => uringFs.writeFile(f, 'z'))),
+          { message: 'injected batch write failure' }
+        );
+      } finally {
+        native.readFilesBatch = origReadBatch;
+        native.writeFilesBatch = origWriteBatch;
+      }
+    }
+  });
 });

@@ -2,6 +2,8 @@
 #define URING_FS_INTERNAL_RING_STATE_HPP
 
 #include "ring_types.hpp"
+#include "sharded_ring_pool.hpp"
+#include <memory>
 
 struct DirectSlotTable {
     bool supported = false;
@@ -200,6 +202,7 @@ struct RingContext {
     RingStats stats;
     uint32_t pending_uv_closes = 0;
     napi_async_cleanup_hook_handle async_cleanup_handle = nullptr;
+    std::unique_ptr<ShardedRingPool> shard_pool;
 
 #ifdef URING_FS_ENABLE_FAULT_INJECTION
     FaultInjectionConfig fault_injection;
@@ -227,6 +230,9 @@ struct RingContext {
             case UV_POLL:
                 delete reinterpret_cast<uv_poll_t*>(h);
                 break;
+            case UV_ASYNC:
+                delete reinterpret_cast<uv_async_t*>(h);
+                break;
             default:
                 break;
         }
@@ -244,6 +250,16 @@ struct RingContext {
 
     inline void Shutdown(napi_env env, napi_async_cleanup_hook_handle cleanup_handle = nullptr) {
         shutting_down = true;
+        if (shard_pool) {
+            shard_pool->StopThreads();
+            uv_async_t* ah = shard_pool->TakeAsyncHandle();
+            if (ah != nullptr) {
+                ah->data = this;
+                pending_uv_closes++;
+                uv_close(reinterpret_cast<uv_handle_t*>(ah), OnUvHandleClosed);
+            }
+            shard_pool.reset();
+        }
         if (handles_initialized) {
             if (flush_hooks_active) {
                 if (prepare_handle) uv_prepare_stop(prepare_handle);
@@ -622,7 +638,9 @@ static void RefEventLoopIfNeeded(RingContext* ctx) {
 }
 
 static void UnrefEventLoopIfIdle(RingContext* ctx) {
-    if (ctx->active_requests == 0 && ctx->in_flight_sqes == 0 && ctx->poll_refd && ctx->handles_initialized && ctx->poll_handle != nullptr) {
+    if (ctx->active_requests == 0 && ctx->in_flight_sqes == 0 &&
+        (!ctx->shard_pool || !ctx->shard_pool->HasActiveWork()) &&
+        ctx->poll_refd && ctx->handles_initialized && ctx->poll_handle != nullptr) {
         uv_unref(reinterpret_cast<uv_handle_t*>(ctx->poll_handle));
         ctx->poll_refd = false;
     }
@@ -638,7 +656,8 @@ static bool ReinitIdleRing(RingContext* ctx, bool is_credential_reset = false) {
         FlushSubmissions(ctx);
     }
 
-    if (ctx->active_requests > 0 || ctx->in_flight_sqes > 0 || ctx->direct_slots.AnyInUse()) {
+    if (ctx->active_requests > 0 || ctx->in_flight_sqes > 0 || ctx->direct_slots.AnyInUse() ||
+        (ctx->shard_pool && ctx->shard_pool->HasActiveWork())) {
         return false;
     }
 
@@ -664,6 +683,9 @@ static bool ReinitIdleRing(RingContext* ctx, bool is_credential_reset = false) {
     }
 
     InitPollHandle(ctx);
+    if (ctx->shard_pool) {
+        ctx->shard_pool->ReinitRings(ctx->restrictions_enabled_config);
+    }
     return true;
 }
 

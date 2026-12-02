@@ -226,9 +226,11 @@ async function main() {
     // Layer 2A: Warm Cache 1000 x 4 KB Reads
     const wFs = await measureWorkload(WARM_ROUNDS, () => Promise.all(smallFiles.map((f) => fsPromises.readFile(f))));
     const wUring = await measureWorkload(WARM_ROUNDS, () => Promise.all(smallFiles.map((f) => uringFs.readFile(f))));
+    const wBatch = await measureWorkload(WARM_ROUNDS, () => uringFs.readFiles(smallFiles));
     printTableHeader('Layer 2A: Warm Cache Reads (1,000 x 4 KB)');
     console.log(fmtRow('node:fs/promises (warm)', wFs));
-    console.log(fmtRow('uring-fs io_uring (warm)', wUring));
+    console.log(fmtRow('uring-fs readFile (auto-batch)', wUring));
+    console.log(fmtRow('uring-fs readFiles (Batch Slab)', wBatch));
 
     // Layer 2B: Cold NVMe Cache 1000 x 4 KB Reads (evict before EVERY round)
     let evictVerified = true;
@@ -238,25 +240,32 @@ async function main() {
     };
     const cFs = await measureWorkload(COLD_ROUNDS, () => Promise.all(smallFiles.map((f) => fsPromises.readFile(f))), evictBefore, 1);
     const cUring = await measureWorkload(COLD_ROUNDS, () => Promise.all(smallFiles.map((f) => uringFs.readFile(f))), evictBefore, 1);
+    const cBatch = await measureWorkload(COLD_ROUNDS, () => uringFs.readFiles(smallFiles), evictBefore, 1);
     printTableHeader(`Layer 2B: Cold NVMe Cache Reads (1,000 x 4 KB, mincoreVerified=${evictVerified})`);
     console.log(fmtRow('node:fs/promises (cold NVMe)', cFs));
-    console.log(fmtRow('uring-fs io_uring (cold NVMe)', cUring));
+    console.log(fmtRow('uring-fs readFile (cold NVMe)', cUring));
+    console.log(fmtRow('uring-fs readFiles (cold NVMe)', cBatch));
 
     // Layer 2C: Warm Cache 100 x 128 KB Reads
     const mFs = await measureWorkload(WARM_ROUNDS, () => Promise.all(medFiles.map((f) => fsPromises.readFile(f))));
     uringFs.setOptimisticReadSize(262144);
     const mUring = await measureWorkload(WARM_ROUNDS, () => Promise.all(medFiles.map((f) => uringFs.readFile(f))));
+    const mBatch = await measureWorkload(WARM_ROUNDS, () => uringFs.readFiles(medFiles));
     uringFs.setOptimisticReadSize(65536);
     printTableHeader('Layer 2C: Warm Cache Medium Reads (100 x 128 KB)');
     console.log(fmtRow('node:fs/promises (100x128KB)', mFs));
-    console.log(fmtRow('uring-fs io_uring (100x128KB)', mUring));
+    console.log(fmtRow('uring-fs readFile (100x128KB)', mUring));
+    console.log(fmtRow('uring-fs readFiles (100x128KB)', mBatch));
 
     // Layer 2D: Concurrent Writes 1000 x 4 KB
+    const writeEntries = writeFiles.map((f) => [f, smallBuf]);
     const wrFs = await measureWorkload(COLD_ROUNDS, () => Promise.all(writeFiles.map((f) => fsPromises.writeFile(f, smallBuf))));
     const wrUring = await measureWorkload(COLD_ROUNDS, () => Promise.all(writeFiles.map((f) => uringFs.writeFile(f, smallBuf))));
+    const wrBatch = await measureWorkload(COLD_ROUNDS, () => uringFs.writeFiles(writeEntries));
     printTableHeader('Layer 2D: Concurrent Writes (1,000 x 4 KB)');
     console.log(fmtRow('node:fs/promises (1000x4KB write)', wrFs));
-    console.log(fmtRow('uring-fs io_uring (1000x4KB write)', wrUring));
+    console.log(fmtRow('uring-fs writeFile (auto-batch)', wrUring));
+    console.log(fmtRow('uring-fs writeFiles (Batch)', wrBatch));
 
     // Layer 2E: Contended Thread Pool (4x pbkdf2 + 100x 4 KB Reads)
     const slice100 = smallFiles.slice(0, 100);

@@ -257,4 +257,86 @@ static void OnPollReadable(uv_poll_t* handle, int status, int events) {
     ProcessCompletions(ctx);
 }
 
+static void OnShardPoolComplete(uv_async_t* handle) {
+    RingContext* ctx = static_cast<RingContext*>(handle->data);
+    if (!ctx || ctx->shutting_down || !ctx->shard_pool) return;
+
+    std::vector<ShardedBatchJob*> done = ctx->shard_pool->DrainCompleted();
+    for (ShardedBatchJob* job : done) {
+        ctx->stats.total_sqes_prepared += job->total_sqes.load(std::memory_order_relaxed);
+        ctx->stats.total_submit_syscalls += job->total_submits.load(std::memory_order_relaxed);
+        ctx->stats.total_cqes_reaped += job->total_cqes.load(std::memory_order_relaxed);
+
+        size_t n = job->items.size();
+        if (ctx->active_requests >= n) {
+            ctx->active_requests -= n;
+        } else {
+            ctx->active_requests = 0;
+        }
+
+        Napi::HandleScope scope(job->env);
+        Napi::CallbackScope cb_scope(job->env, ctx->async_context);
+
+        if (job->is_write) {
+            bool any_err = false;
+            for (const auto& it : job->items) {
+                if (it.saved_errno != 0) {
+                    any_err = true;
+                    break;
+                }
+            }
+            if (!any_err) {
+                job->deferred.Resolve(job->env.Null());
+            } else {
+                Napi::Int32Array errs = Napi::Int32Array::New(job->env, n * 2);
+                int32_t* ep = errs.Data();
+                for (size_t i = 0; i < n; ++i) {
+                    ep[i * 2] = -job->items[i].saved_errno;
+                    ep[i * 2 + 1] = static_cast<int32_t>(job->items[i].syscall_id);
+                }
+                job->deferred.Resolve(errs);
+            }
+        } else {
+            Napi::Array slabs_arr = Napi::Array::New(job->env, SHARD_COUNT);
+            for (uint32_t s = 0; s < SHARD_COUNT; ++s) {
+                if (job->slabs[s].data != nullptr && job->slabs[s].len > 0) {
+                    char* raw = job->slabs[s].data;
+                    size_t len = job->slabs[s].len;
+                    job->slabs[s].data = nullptr;
+                    job->slabs[s].len = 0;
+                    job->slabs[s].cap = 0;
+                    slabs_arr.Set(
+                        s,
+                        Napi::Buffer<char>::New(job->env, raw, len, [](Napi::Env, char* p) { std::free(p); })
+                    );
+                } else {
+                    slabs_arr.Set(s, job->env.Null());
+                }
+            }
+            Napi::Float64Array meta = Napi::Float64Array::New(job->env, n * 3);
+            double* mp = meta.Data();
+            for (size_t i = 0; i < n; ++i) {
+                const auto& it = job->items[i];
+                if (it.saved_errno != 0) {
+                    mp[i * 3] = -static_cast<double>(it.saved_errno);
+                    mp[i * 3 + 1] = static_cast<double>(it.syscall_id);
+                    mp[i * 3 + 2] = 0.0;
+                } else {
+                    mp[i * 3] = static_cast<double>(it.shard_idx);
+                    mp[i * 3 + 1] = static_cast<double>(it.slab_offset);
+                    mp[i * 3 + 2] = static_cast<double>(it.bytes_read);
+                }
+            }
+            Napi::Object out = Napi::Object::New(job->env);
+            out.Set("slabs", slabs_arr);
+            out.Set("meta", meta);
+            job->deferred.Resolve(out);
+        }
+
+        ctx->shard_pool->NotifyBatchResolved();
+        delete job;
+    }
+    UnrefEventLoopIfIdle(ctx);
+}
+
 #endif // URING_FS_INTERNAL_RING_LOOP_HPP

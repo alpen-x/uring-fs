@@ -201,6 +201,10 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
             }
 
             ctx->handles_initialized = true;
+            if (uv_loop == uv_default_loop()) {
+                ctx->shard_pool = std::make_unique<ShardedRingPool>();
+                ctx->shard_pool->Init(uv_loop, ctx, OnShardPoolComplete, ctx->restrictions_enabled_config);
+            }
             napi_add_async_cleanup_hook(env, AsyncCleanupModule, ctx, nullptr);
         }
     }
@@ -250,6 +254,9 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
 #endif
     exports.Set("probeDisallowedOpcode", Napi::Function::New(env, ProbeDisallowedOpcode));
     exports.Set("setRestrictionsConfig", Napi::Function::New(env, SetRestrictionsConfig));
+    exports.Set("isShardPoolAvailable", Napi::Function::New(env, IsShardPoolAvailable));
+    exports.Set("readFilesBatch", Napi::Function::New(env, ReadFilesBatchUring));
+    exports.Set("writeFilesBatch", Napi::Function::New(env, WriteFilesBatchUring));
 
     return exports;
 }
