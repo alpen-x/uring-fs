@@ -3,6 +3,20 @@
 
 #include "uring_compat.hpp"
 
+struct RingContext;
+
+enum class LinkSchedResult {
+    Scheduled,
+    RetryLater,
+    FallbackUnlinked,
+    FatalOom
+};
+
+struct ReapedCqe {
+    uint64_t data;
+    int32_t res;
+};
+
 enum OperationType {
     OP_READ_FILE,
     OP_READ_AT,
@@ -20,6 +34,7 @@ enum OperationType {
     OP_FH_FSYNC,
     OP_FH_FALLOCATE,
     OP_FH_FADVISE,
+    OP_FH_STAT,
     OP_FH_CLOSE,
     OP_WRITE_FILE,
     OP_COPY_FILE,
@@ -68,6 +83,7 @@ struct BatchSlice {
 };
 
 struct IORequest {
+    RingContext* ctx;
     Napi::Env env;
     Napi::Promise::Deferred deferred;
     OperationType op;
@@ -125,7 +141,15 @@ struct IORequest {
     const char* failed_syscall;
     struct statx stx;
 
-    inline IORequest(Napi::Env e, OperationType o, RequestStage initial_stage, std::string p);
+    IORequest* prev_live = nullptr;
+    IORequest* next_live = nullptr;
+
+    inline IORequest(RingContext* c, Napi::Env e, OperationType o, RequestStage initial_stage, std::string p);
+
+    IORequest(const IORequest&) = delete;
+    IORequest& operator=(const IORequest&) = delete;
+    IORequest(IORequest&&) = delete;
+    IORequest& operator=(IORequest&&) = delete;
 
     ~IORequest();
 };
@@ -138,6 +162,7 @@ struct RingStats {
     uint64_t peak_in_flight = 0;
     uint64_t overflow_queued = 0;
     uint64_t credential_resets = 0;
+    uint64_t cq_overflows = 0;
     uint32_t queue_depth = 0;
 };
 

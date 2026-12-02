@@ -3008,6 +3008,7 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
       const disabledBackend = require(backendPath);
       assert.equal(disabledBackend.getNative(), null);
       assert.match(disabledBackend.getUnsupportedReason(), /URING_FS_DISABLE_NATIVE=1/);
+      assert.deepEqual(disabledBackend.probeRingRestriction(), { restricted: false, blockedSocketErrno: -38 });
 
       process.env.URING_FS_DISABLE_NATIVE = 'stub';
       delete require.cache[backendPath];
@@ -3230,6 +3231,15 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
       }
     );
 
+    await assert.rejects(
+      () => uringFs.writeFile(tmpDir, 'x'),
+      (err) => {
+        assert.equal(err.code, 'EISDIR');
+        assert.match(err.stack, /\n\s+at /);
+        return true;
+      }
+    );
+
     // Also verify UringFileHandle native rejections include caller stack frames
     const roFile = path.join(tmpDir, 'round4_ro_handle.txt');
     await uringFs.writeFile(roFile, 'ro');
@@ -3285,5 +3295,407 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
     const liveAc = new AbortController();
     await uringFs.rmdir(workerRmdirDir, { fallback: 'worker', signal: liveAc.signal });
     assert.equal(await uringFs.exists(workerRmdirDir), false);
+  });
+
+  test('32. v1.3.4 Kernel Opcode Restrictions (IORING_REGISTER_RESTRICTIONS), CQSIZE 4x, getRingStatus, and Intrusive/RAII Engine Verification', async () => {
+    const { spawnSync } = require('node:child_process');
+
+    // A. Ring stats & restriction probe telemetry
+    const stats = uringFs.getRingStats();
+    assert.equal(typeof stats.restrictionsSupported, 'boolean');
+    assert.equal(typeof stats.allowedOpcodesCount, 'number');
+    assert.equal(typeof stats.cqSize, 'number');
+    assert.equal(typeof stats.cqOverflows, 'number');
+    assert.ok(stats.cqOverflows >= 0);
+
+    const probe = uringFs.probeRingRestriction();
+    if (uringFs.isUringSupported()) {
+      assert.equal(stats.restrictionsSupported, true);
+      assert.equal(stats.allowedOpcodesCount, 22);
+      assert.ok(stats.cqSize >= stats.queueDepth, `Expected cqSize (${stats.cqSize}) >= queueDepth (${stats.queueDepth})`);
+      assert.equal(stats.cqSize, stats.queueDepth * 4);
+      assert.deepEqual(probe, { restricted: true, blockedSocketErrno: -13 });
+    } else {
+      assert.equal(stats.restrictionsSupported, false);
+      assert.equal(stats.allowedOpcodesCount, 0);
+      assert.equal(stats.cqSize, 0);
+      assert.equal(stats.cqOverflows, 0);
+      assert.deepEqual(probe, { restricted: false, blockedSocketErrno: -38 });
+    }
+
+    // B. getRingStatus() and ESM export parity
+    const status = uringFs.getRingStatus();
+    assert.deepEqual(status, {
+      activeBackend: uringFs.getActiveBackend(),
+      isUringSupported: uringFs.isUringSupported(),
+      fallbackReason: uringFs.getUnsupportedReason(),
+      restrictionsSupported: stats.restrictionsSupported,
+      allowedOpcodesCount: stats.allowedOpcodesCount,
+      queueDepth: stats.queueDepth,
+      cqSize: stats.cqSize,
+      optimisticReadSize: stats.optimisticReadSize,
+    });
+
+    const esm = await import('../index.mjs');
+    assert.equal(typeof esm.probeRingRestriction, 'function');
+    assert.equal(typeof esm.getRingStatus, 'function');
+
+    // C. configure({ restrictions }) toggle & TypeError validation
+    assert.throws(
+      () => uringFs.configure({ restrictions: 'bad' }),
+      (err) => err instanceof TypeError && err.code === 'ERR_INVALID_ARG_TYPE'
+    );
+
+    try {
+      const cfgOff = uringFs.configure({ restrictions: false });
+      assert.equal(cfgOff.restrictions, false);
+      assert.equal(uringFs.getRingStats().restrictionsSupported, false);
+      assert.equal(uringFs.getRingStatus().restrictionsSupported, false);
+      assert.equal(uringFs.getRingStats().allowedOpcodesCount, 0);
+      const probeOff = uringFs.probeRingRestriction();
+      assert.equal(probeOff.restricted, false);
+      assert.notEqual(probeOff.blockedSocketErrno, -13);
+
+      const cfgOn = uringFs.configure({ restrictions: true });
+      assert.equal(cfgOn.restrictions, true);
+      if (uringFs.isUringSupported()) {
+        const stOn = uringFs.getRingStats();
+        assert.equal(stOn.restrictionsSupported, true);
+        assert.equal(uringFs.getRingStatus().restrictionsSupported, true);
+        assert.equal(stOn.allowedOpcodesCount, 22);
+        assert.equal(stOn.directFdsSupported, true);
+        assert.deepEqual(uringFs.probeRingRestriction(), { restricted: true, blockedSocketErrno: -13 });
+      }
+
+      // Regression guard: configure({ restrictions }) while a direct-slot handle is open must NOT tear down the live ring
+      const guardFile = path.join(tmpDir, 'v134_reinit_guard.txt');
+      await uringFs.writeFile(guardFile, 'active-handle-guard');
+      const openFh = await uringFs.open(guardFile, 'r');
+      try {
+        if (uringFs.isUringSupported()) {
+          assert.equal(uringFs.getRingStats().directFdsInUse, 1);
+          uringFs.configure({ restrictions: false });
+          // Ring remains active and restricted while direct slot is in use
+          assert.equal(uringFs.getRingStats().restrictionsSupported, true);
+        }
+        const buf = Buffer.alloc(19);
+        const { bytesRead } = await openFh.read(buf, 0, 19, 0);
+        assert.equal(bytesRead, 19);
+        assert.equal(buf.toString('utf8'), 'active-handle-guard');
+      } finally {
+        await openFh.close();
+      }
+      // Once the handle is closed and the ring is idle, configure({ restrictions: false }) applies cleanly
+      uringFs.configure({ restrictions: false });
+      assert.equal(uringFs.getRingStats().restrictionsSupported, false);
+      uringFs.configure({ restrictions: true });
+      if (uringFs.isUringSupported()) {
+        assert.equal(uringFs.getRingStats().restrictionsSupported, true);
+      }
+    } finally {
+      uringFs.configure({ restrictions: process.env.URING_FS_RESTRICTIONS !== '0' });
+    }
+
+    // D. URING_FS_RESTRICTIONS=0 child process override
+    const childFile = path.join(tmpDir, 'v134_no_restrictions.txt');
+    const childRes = spawnSync(
+      process.execPath,
+      [
+        '-e',
+        `const assert = require('node:assert/strict');
+         const u = require('./index.js');
+         (async () => {
+           const st = u.getRingStats();
+           assert.equal(st.restrictionsSupported, false);
+           assert.equal(st.allowedOpcodesCount, 0);
+           assert.equal(u.probeRingRestriction().restricted, false);
+           await u.writeFile(${JSON.stringify(childFile)}, 'unrestricted-ok');
+           assert.equal(await u.readFile(${JSON.stringify(childFile)}, 'utf8'), 'unrestricted-ok');
+         })().catch((err) => { console.error(err); process.exit(1); });`,
+      ],
+      {
+        cwd: path.join(__dirname, '..'),
+        env: { ...process.env, URING_FS_RESTRICTIONS: '0' },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(childRes.status, 0, `URING_FS_RESTRICTIONS=0 subprocess failed: ${childRes.stderr}`);
+
+    // E. Intrusive live_requests_head teardown & RAII DirectSlotTable / OptimisticBufferPool verification
+    const poolFile = path.join(tmpDir, 'v134_raii_pool.txt');
+    await uringFs.writeFile(poolFile, 'raii-buffer-pool-test-payload');
+    const prevOptSize = uringFs.getRingStats().optimisticReadSize;
+    try {
+      uringFs.setOptimisticReadSize(4096);
+      await Promise.all(Array.from({ length: 32 }, () => uringFs.readFile(poolFile, 'utf8')));
+      uringFs.setOptimisticReadSize(8192);
+      const reads = await Promise.all(Array.from({ length: 32 }, () => uringFs.readFile(poolFile, 'utf8')));
+      for (const content of reads) {
+        assert.equal(content, 'raii-buffer-pool-test-payload');
+      }
+    } finally {
+      uringFs.setOptimisticReadSize(prevOptSize);
+    }
+
+    // Concurrent probe while requests are in-flight
+    const inflightReads = Promise.all(Array.from({ length: 16 }, () => uringFs.readFile(poolFile, 'utf8')));
+    const concurrentProbe = uringFs.probeRingRestriction();
+    await inflightReads;
+    if (uringFs.isUringSupported()) {
+      assert.deepEqual(concurrentProbe, { restricted: true, blockedSocketErrno: -13 });
+    } else {
+      assert.deepEqual(concurrentProbe, { restricted: false, blockedSocketErrno: -38 });
+    }
+
+    const postStats = uringFs.getRingStats();
+    assert.equal(postStats.activeRequests, 0);
+    assert.equal(postStats.directFdsInUse, 0);
+
+    // Intrusive live_requests_head CleanupModule teardown with queued requests (io_uring_queue_exit before freeing buffers)
+    const intrusiveChild = spawnSync(
+      process.execPath,
+      [
+        '-e',
+        `const u = require('./index.js');
+         const p = ${JSON.stringify(poolFile)};
+         for (let i = 0; i < 1200; i++) {
+           u.readFile(p).catch(() => {});
+         }
+         process.exit(0);`,
+      ],
+      {
+        cwd: path.join(__dirname, '..'),
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(intrusiveChild.signal, null);
+    assert.equal(intrusiveChild.status, 0, `Intrusive CleanupModule subprocess failed: ${intrusiveChild.stderr}`);
+
+    // F. OIDC Trusted Publishing & npm stage publish fallback regression guard in publish.yml
+    const publishYml = await uringFs.readFile(
+      path.join(__dirname, '..', '.github', 'workflows', 'publish.yml'),
+      'utf8'
+    );
+    assert.match(publishYml, /id-token:\s*write/);
+    assert.match(
+      publishYml,
+      /npm publish --provenance --access public \|\| npm stage publish --provenance --access public/
+    );
+  });
+
+  test('33. v1.3.4 Security & Concurrency Hardening (worker_threads, directSlot ownership, fault-injection stripping, JS guards)', async () => {
+    const { Worker } = require('node:worker_threads');
+    const { getNative } = require('../lib/backend');
+    const { DedicatedWorkerPool } = require('../lib/worker_fallback');
+    const native = getNative();
+
+    // 33A: Concurrent worker_threads isolation with per-env RingContext
+    const wtDir = path.join(tmpDir, 'wt-isolation');
+    await uringFs.mkdir(wtDir, { recursive: true });
+    const workerCode = `
+      const { parentPort, workerData } = require('node:worker_threads');
+      const path = require('node:path');
+      const uringFs = require(path.join(workerData.rootDir, 'index.js'));
+      (async () => {
+        const file = path.join(workerData.wtDir, 'worker-' + workerData.id + '.txt');
+        const payload = 'hello-worker-' + workerData.id;
+        await uringFs.writeFile(file, payload);
+        const readBack = await uringFs.readFile(file, 'utf8');
+        if (readBack !== payload) throw new Error('Mismatch: ' + readBack);
+        const fh = await uringFs.open(file, 'r+');
+        try {
+          const st = await fh.stat();
+          if (st.size !== payload.length) throw new Error('Size mismatch: ' + st.size);
+          await fh.writeAt(Buffer.from('!'), payload.length);
+          const ch = await fh.readAt(payload.length, 1, 'utf8');
+          if (ch !== '!') throw new Error('ReadAt mismatch: ' + ch);
+        } finally {
+          await fh.close();
+        }
+        parentPort.postMessage({ ok: true, id: workerData.id });
+      })().catch((err) => {
+        parentPort.postMessage({ ok: false, error: err && err.stack ? err.stack : String(err) });
+      });
+    `;
+
+    const workerResults = await Promise.all(
+      [0, 1, 2, 3].map((id) => new Promise((resolve, reject) => {
+        const w = new Worker(workerCode, {
+          eval: true,
+          workerData: { id, rootDir: path.join(__dirname, '..'), wtDir }
+        });
+        w.once('message', (msg) => {
+          if (msg.ok) resolve(msg);
+          else reject(new Error(`Worker ${id} failed: ${msg.error}`));
+        });
+        w.once('error', reject);
+        w.once('exit', (code) => {
+          if (code !== 0) reject(new Error(`Worker ${id} exited with code ${code}`));
+        });
+      }))
+    );
+    assert.equal(workerResults.length, 4);
+    // Main thread ring must still work after worker_threads exit
+    const postWtFile = path.join(wtDir, 'main-after-wt.txt');
+    await uringFs.writeFile(postWtFile, 'main-ok');
+    assert.equal(await uringFs.readFile(postWtFile, 'utf8'), 'main-ok');
+
+    // 33B: Production fault-injection stripping
+    if (process.env.URING_FS_ENABLE_FAULT_INJECTION !== '1' && uringFs.isUringSupported() && native) {
+      assert.equal(native.setFaultInjection, undefined);
+    }
+
+    // 33C: directSlot ownership EBADF & ParseFhRwArgs TypeError
+    if (uringFs.isUringSupported() && native) {
+      const slotFile = path.join(wtDir, 'slot-check.txt');
+      await uringFs.writeFile(slotFile, 'abcd');
+      const fh = await uringFs.open(slotFile, 'r');
+      try {
+        await assert.rejects(
+          () => native.fhRead(fh.fd, 999, Buffer.alloc(4), 0, 4),
+          (err) => err.code === 'EBADF'
+        );
+        await assert.rejects(
+          () => native.fhClose(-1, 999),
+          (err) => err.code === 'EBADF'
+        );
+        assert.throws(
+          () => native.fhRead(fh.fd, fh.directSlot, Buffer.alloc(4), 'bad', 4),
+          (err) => err instanceof TypeError && !/detached ArrayBufferView/i.test(err.message)
+        );
+      } finally {
+        await fh.close();
+      }
+    }
+
+    // 33D: JS Security & Correctness
+    const jsFile = path.join(wtDir, 'js-guards.txt');
+    await uringFs.writeFile(jsFile, 'guards');
+
+    // FileHandle.writeAt non-string/non-buffer validation & relative path stat after chdir
+    const origCwd = process.cwd();
+    const relPath = path.relative(origCwd, jsFile);
+    const fh = await uringFs.open(relPath, 'r+');
+    try {
+      await assert.rejects(
+        () => fh.writeAt(null, 0),
+        (err) => err instanceof TypeError && err.code === 'ERR_INVALID_ARG_TYPE'
+      );
+      process.chdir(os.tmpdir());
+      const st = await fh.stat();
+      assert.equal(st.size, 6);
+    } finally {
+      process.chdir(origCwd);
+      await fh.close();
+    }
+
+    // readv / writev empty buffers with aborted signal
+    await assert.rejects(
+      () => uringFs.readv(jsFile, [], { signal: AbortSignal.abort() }),
+      (err) => err.name === 'AbortError' || err.code === 'ABORT_ERR'
+    );
+    await assert.rejects(
+      () => uringFs.writev(jsFile, [], { signal: AbortSignal.abort() }),
+      (err) => err.name === 'AbortError' || err.code === 'ABORT_ERR'
+    );
+
+    // writeFile empty string encoding rejection
+    await assert.rejects(
+      () => uringFs.writeFile(jsFile, 'x', { encoding: '' }),
+      (err) => err.code === 'ERR_INVALID_ARG_VALUE'
+    );
+
+    // fadvise omitted / undefined advice defaults to POSIX_FADV_NORMAL
+    await uringFs.fadvise(jsFile, 0, 4);
+    await uringFs.fadvise(jsFile, 0, 4, undefined);
+
+    // exists fast-path & general path
+    assert.equal(await uringFs.exists(jsFile), true);
+    assert.equal(await uringFs.exists(path.join(wtDir, 'does-not-exist.txt')), false);
+    assert.equal(await uringFs.exists(path.join(wtDir, 'does-not-exist.txt'), {}), false);
+
+    // Draining worker isolation in DedicatedWorkerPool
+    const pool = new DedicatedWorkerPool(2);
+    try {
+      assert.equal(await pool.exec('readFile', [jsFile, 'utf8'], 'utf8'), 'guards');
+      assert.equal(await pool.exec('readFile', [jsFile, 'utf8'], 'utf8'), 'guards');
+
+      // Case 1: Draining worker emits 'error' -> only its pending op rejects, active worker stays healthy
+      const p0 = pool.exec('readFile', [jsFile, 'utf8'], 'utf8');
+      const p1 = pool.exec('readFile', [jsFile, 'utf8'], 'utf8');
+      const r1 = pool.resize(1);
+      const drainingSlot1 = [...pool.drainingWorkers][0];
+      assert.ok(drainingSlot1, 'Expected a draining worker slot after resize(1)');
+      drainingSlot1.worker.emit('error', new Error('simulated draining worker error'));
+      await assert.rejects(() => p1, { message: 'simulated draining worker error' });
+      assert.equal(await p0, 'guards');
+      await r1;
+      assert.equal(await pool.exec('readFile', [jsFile, 'utf8'], 'utf8'), 'guards');
+
+      // Case 2: Draining worker emits 'exit' -> only its pending op rejects with ERR_WORKER_EXITED
+      await pool.resize(2);
+      const p2 = pool.exec('readFile', [jsFile, 'utf8'], 'utf8');
+      const p3 = pool.exec('readFile', [jsFile, 'utf8'], 'utf8');
+      const r2 = pool.resize(1);
+      const drainingSlot2 = [...pool.drainingWorkers][0];
+      assert.ok(drainingSlot2, 'Expected a draining worker slot after second resize(1)');
+      drainingSlot2.worker.emit('exit', 1);
+      drainingSlot2.worker.terminate().catch(() => {});
+      await assert.rejects(() => p3, { code: 'ERR_WORKER_EXITED' });
+      assert.equal(await p2, 'guards');
+      await r2;
+      assert.equal(await pool.exec('readFile', [jsFile, 'utf8'], 'utf8'), 'guards');
+    } finally {
+      await pool.terminate();
+    }
+
+    // 33E: True POSIX fd semantics for fh.stat() & fh.readv() after unlink + single-capture async stack
+    const unlinkTarget = path.join(wtDir, 'open-inode-check.txt');
+    await uringFs.writeFile(unlinkTarget, 'open-inode-payload');
+    const fhUnlink = await uringFs.open(unlinkTarget, 'r');
+    try {
+      if (uringFs.isUringSupported()) {
+        assert.ok(fhUnlink.fd >= 0, `Expected fhUnlink.fd >= 0, got ${fhUnlink.fd}`);
+      }
+      await uringFs.unlink(unlinkTarget);
+      await uringFs.writeFile(unlinkTarget, 'replacement');
+      const stUnlinked = await fhUnlink.stat();
+      assert.equal(stUnlinked.size, 18);
+      const rvEmpty = await fhUnlink.readv([Buffer.alloc(0)]);
+      assert.equal(rvEmpty.bytesRead, 0);
+
+      if (uringFs.isUringSupported() && native) {
+        await assert.rejects(() => native.fhStat(-1, -1), { code: 'EBADF' });
+        await assert.rejects(() => native.fhStat(fhUnlink.fd, 999), { code: 'EBADF' });
+      }
+    } finally {
+      await fhUnlink.close();
+    }
+
+    if (uringFs.isUringSupported()) {
+      const origCapture = Error.captureStackTrace;
+      let captureCount = 0;
+      Error.captureStackTrace = function (...args) {
+        captureCount++;
+        return origCapture.apply(this, args);
+      };
+      try {
+        async function namedCallerForStackCheck() {
+          return await uringFs.readFile(path.join(wtDir, 'no-such-file-stack.txt'));
+        }
+        await assert.rejects(
+          () => namedCallerForStackCheck(),
+          (err) => {
+            assert.equal(err.code, 'ENOENT');
+            assert.match(err.stack, /namedCallerForStackCheck/);
+            assert.doesNotMatch(err.stack, /lib[\\/]validators\.js/);
+            return true;
+          }
+        );
+        assert.equal(captureCount, 1);
+      } finally {
+        Error.captureStackTrace = origCapture;
+      }
+    }
   });
 });

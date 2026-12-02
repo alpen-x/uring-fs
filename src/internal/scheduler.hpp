@@ -31,6 +31,8 @@ static void PrepSqeBody(struct io_uring_sqe* sqe, IORequest* req, RequestStage s
                     ? (STATX_MODE | STATX_UID | STATX_GID)
                     : STATX_TYPE;
                 io_uring_prep_statx(sqe, AT_FDCWD, req->path.c_str(), 0, mask, &req->stx);
+            } else if (req->op == OP_FH_STAT) {
+                io_uring_prep_statx(sqe, req->fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS | STATX_BTIME, &req->stx);
             } else if (req->direct_slot >= 0) {
                 io_uring_prep_statx(sqe, AT_FDCWD, req->path.c_str(), 0, STATX_SIZE | STATX_MODE, &req->stx);
             } else {
@@ -160,22 +162,22 @@ static void PrepSqeBody(struct io_uring_sqe* sqe, IORequest* req, RequestStage s
     }
 }
 
-static void PrepSqeForRequest(struct io_uring_sqe* sqe, IORequest* req) {
+static void PrepSqeForRequest(RingContext* ctx, struct io_uring_sqe* sqe, IORequest* req) {
     PrepSqeBody(sqe, req, req->stage);
     io_uring_sqe_set_data(sqe, req);
-    unsubmitted_sqes++;
-    in_flight_sqes++;
-    stats.total_sqes_prepared++;
+    ctx->unsubmitted_sqes++;
+    ctx->in_flight_sqes++;
+    ctx->stats.total_sqes_prepared++;
 }
 
-static bool HasSqSpaceForChain(uint32_t num_sqes) {
-    if (in_flight_sqes + num_sqes > stats.queue_depth) {
+static bool HasSqSpaceForChain(RingContext* ctx, uint32_t num_sqes) {
+    if (ctx->in_flight_sqes + num_sqes > ctx->stats.queue_depth) {
         return false;
     }
-    if (io_uring_sq_space_left(&ring) < num_sqes && unsubmitted_sqes > 0) {
-        FlushSubmissions();
+    if (io_uring_sq_space_left(&ctx->ring) < num_sqes && ctx->unsubmitted_sqes > 0) {
+        FlushSubmissions(ctx);
     }
-    return io_uring_sq_space_left(&ring) >= num_sqes;
+    return io_uring_sq_space_left(&ctx->ring) >= num_sqes;
 }
 
 static void InitLinkedChainSqes(
@@ -186,8 +188,9 @@ static void InitLinkedChainSqes(
     mode_t open_mode,
     struct io_uring_sqe** out_sqes
 ) {
+    RingContext* ctx = req->ctx;
     for (uint32_t i = 0; i < num_sqes; ++i) {
-        out_sqes[i] = io_uring_get_sqe(&ring);
+        out_sqes[i] = io_uring_get_sqe(&ctx->ring);
         io_uring_sqe_set_data(out_sqes[i], req);
     }
 
@@ -206,39 +209,44 @@ static void InitLinkedChainSqes(
     io_uring_prep_close_direct(out_sqes[num_sqes - 1], static_cast<unsigned>(slot));
 }
 
-static bool ReserveLinkedChain(
+static LinkSchedResult ReserveLinkedChain(
     IORequest* req,
     uint32_t num_sqes,
     int open_flags,
     mode_t open_mode,
     struct io_uring_sqe** out_sqes
 ) {
-    if (!direct_fds_supported || !HasSqSpaceForChain(num_sqes)) {
-        return false;
+    RingContext* ctx = req->ctx;
+    if (!ctx->direct_slots.supported) {
+        return LinkSchedResult::FallbackUnlinked;
     }
-    int slot = AllocateDirectSlot();
+    if (!HasSqSpaceForChain(ctx, num_sqes)) {
+        return LinkSchedResult::RetryLater;
+    }
+    int slot = ctx->direct_slots.Allocate(false);
     if (slot < 0) {
-        return false;
+        return LinkSchedResult::RetryLater;
     }
     InitLinkedChainSqes(req, num_sqes, slot, open_flags, open_mode, out_sqes);
-    return true;
+    return LinkSchedResult::Scheduled;
 }
 
-static void CommitLinkedSqes(uint32_t num_sqes) {
-    unsubmitted_sqes += num_sqes;
-    in_flight_sqes += num_sqes;
-    stats.total_sqes_prepared += num_sqes;
-    ArmPrepareHookIfNeeded();
+static void CommitLinkedSqes(RingContext* ctx, uint32_t num_sqes) {
+    ctx->unsubmitted_sqes += num_sqes;
+    ctx->in_flight_sqes += num_sqes;
+    ctx->stats.total_sqes_prepared += num_sqes;
+    ArmPrepareHookIfNeeded(ctx);
 }
 
-static bool TryScheduleLinkedWrite(IORequest* req) {
-    if (req->size > MAX_IO_CHUNK) return false;
+static LinkSchedResult TryScheduleLinkedWrite(IORequest* req) {
+    if (req->size > MAX_IO_CHUNK) return LinkSchedResult::FallbackUnlinked;
     uint32_t needed = (req->size == 0)
         ? (req->flush_after_write ? 3 : 2)
         : (req->flush_after_write ? 4 : 3);
     struct io_uring_sqe* sqes[4];
-    if (!ReserveLinkedChain(req, needed, req->open_flags, req->mode, sqes)) {
-        return false;
+    LinkSchedResult res = ReserveLinkedChain(req, needed, req->open_flags, req->mode, sqes);
+    if (res != LinkSchedResult::Scheduled) {
+        return res;
     }
     uint32_t idx = 1;
     if (req->size > 0) {
@@ -251,42 +259,49 @@ static bool TryScheduleLinkedWrite(IORequest* req) {
         io_uring_prep_fsync(sqes[idx], req->direct_slot, req->fsync_flags);
         sqes[idx]->flags |= IOSQE_FIXED_FILE | IOSQE_IO_HARDLINK;
     }
-    CommitLinkedSqes(needed);
-    return true;
+    CommitLinkedSqes(req->ctx, needed);
+    return LinkSchedResult::Scheduled;
 }
 
-static bool TryScheduleLinked3Sqe(
+static LinkSchedResult TryScheduleLinked3Sqe(
     IORequest* req,
     RequestStage mid_stage,
     int open_flags,
     mode_t open_mode = 0
 ) {
     struct io_uring_sqe* sqes[3];
-    if (!ReserveLinkedChain(req, 3, open_flags, open_mode, sqes)) {
-        return false;
+    LinkSchedResult res = ReserveLinkedChain(req, 3, open_flags, open_mode, sqes);
+    if (res != LinkSchedResult::Scheduled) {
+        return res;
     }
     PrepSqeBody(sqes[1], req, mid_stage);
     sqes[1]->flags |= IOSQE_FIXED_FILE | IOSQE_IO_HARDLINK;
-    CommitLinkedSqes(3);
-    return true;
+    CommitLinkedSqes(req->ctx, 3);
+    return LinkSchedResult::Scheduled;
 }
 
 // Unified Optimization #1 + #2:
 // - When optimistic_read_size > 0: links OPENAT_DIRECT(slot) -> READ(slot, optimistic_read_size) in a single submission.
 // - When optimistic_read_size == 0: links OPENAT_DIRECT(slot) -> STATX(path) in Pair 1, then READ(slot) -> CLOSE_DIRECT(slot) in Pair 2.
-static bool TryScheduleLinkedReadPair1(IORequest* req) {
-    if (!direct_fds_supported || !HasSqSpaceForChain(2)) {
-        return false;
+static LinkSchedResult TryScheduleLinkedReadPair1(IORequest* req) {
+    RingContext* ctx = req->ctx;
+    if (!ctx->direct_slots.supported) {
+        return LinkSchedResult::FallbackUnlinked;
     }
-    int slot = AllocateDirectSlot();
+    if (!HasSqSpaceForChain(ctx, 2)) {
+        return LinkSchedResult::RetryLater;
+    }
+    int slot = ctx->direct_slots.Allocate(false);
     if (slot < 0) {
-        return false;
+        return LinkSchedResult::RetryLater;
     }
     if (req->optimistic_read_size > 0) {
-        req->buffer = AcquireOptimisticBuffer(req->optimistic_read_size);
+        req->buffer = ctx->optimistic_pool.Acquire(req->optimistic_read_size, ctx->default_optimistic_read_size);
         if (!req->buffer) {
-            FreeDirectSlot(slot);
-            return false;
+            ctx->direct_slots.Free(slot);
+            req->saved_errno = ENOMEM;
+            req->failed_syscall = "read";
+            return LinkSchedResult::FatalOom;
         }
         req->buffer_capacity = req->optimistic_read_size;
         req->size = req->optimistic_read_size;
@@ -302,12 +317,12 @@ static bool TryScheduleLinkedReadPair1(IORequest* req) {
     req->needs_retry = false;
     req->close_canceled = false;
 
-    struct io_uring_sqe* sqe0 = io_uring_get_sqe(&ring);
+    struct io_uring_sqe* sqe0 = io_uring_get_sqe(&ctx->ring);
     io_uring_prep_openat_direct(sqe0, AT_FDCWD, req->path.c_str(), req->open_flags & ~O_CLOEXEC, req->mode, static_cast<unsigned>(slot));
     sqe0->flags |= IOSQE_IO_LINK;
     io_uring_sqe_set_data(sqe0, req);
 
-    struct io_uring_sqe* sqe1 = io_uring_get_sqe(&ring);
+    struct io_uring_sqe* sqe1 = io_uring_get_sqe(&ctx->ring);
     if (req->optimistic_read) {
         size_t opt_len = req->optimistic_read_size > MAX_IO_CHUNK ? static_cast<size_t>(MAX_IO_CHUNK) : req->optimistic_read_size;
         io_uring_prep_read(sqe1, slot, req->buffer, static_cast<unsigned>(opt_len), 0);
@@ -317,21 +332,27 @@ static bool TryScheduleLinkedReadPair1(IORequest* req) {
     }
     io_uring_sqe_set_data(sqe1, req);
 
-    CommitLinkedSqes(2);
-    return true;
+    CommitLinkedSqes(ctx, 2);
+    return LinkSchedResult::Scheduled;
 }
 
-static bool TryScheduleLinkedReadAt(IORequest* req) {
-    if (!direct_fds_supported || req->size > MAX_IO_CHUNK || !HasSqSpaceForChain(3)) {
-        return false;
+static LinkSchedResult TryScheduleLinkedReadAt(IORequest* req) {
+    RingContext* ctx = req->ctx;
+    if (!ctx->direct_slots.supported || req->size > MAX_IO_CHUNK) {
+        return LinkSchedResult::FallbackUnlinked;
     }
-    int slot = AllocateDirectSlot();
+    if (!HasSqSpaceForChain(ctx, 3)) {
+        return LinkSchedResult::RetryLater;
+    }
+    int slot = ctx->direct_slots.Allocate(false);
     if (slot < 0) {
-        return false;
+        return LinkSchedResult::RetryLater;
     }
     if (!AllocateReadBuffer(req)) {
-        FreeDirectSlot(slot);
-        return false;
+        ctx->direct_slots.Free(slot);
+        req->saved_errno = ENOMEM;
+        req->failed_syscall = "read";
+        return LinkSchedResult::FatalOom;
     }
     struct io_uring_sqe* sqes[3];
     InitLinkedChainSqes(req, 3, slot, req->open_flags, req->mode, sqes);
@@ -339,12 +360,13 @@ static bool TryScheduleLinkedReadAt(IORequest* req) {
     unsigned int chunk = req->size > 0 ? static_cast<unsigned int>(req->size) : 1;
     io_uring_prep_read(sqes[1], req->direct_slot, req->buffer, chunk, req->file_offset);
     sqes[1]->flags |= IOSQE_FIXED_FILE | IOSQE_IO_HARDLINK;
-    CommitLinkedSqes(3);
-    return true;
+    CommitLinkedSqes(ctx, 3);
+    return LinkSchedResult::Scheduled;
 }
 
 static bool TryScheduleLinkedReadPair2(IORequest* req) {
-    if (!HasSqSpaceForChain(2)) {
+    RingContext* ctx = req->ctx;
+    if (!HasSqSpaceForChain(ctx, 2)) {
         return false;
     }
     req->is_linked_chain = true;
@@ -356,33 +378,34 @@ static bool TryScheduleLinkedReadPair2(IORequest* req) {
     size_t remaining = req->size - req->offset;
     unsigned int chunk = remaining > MAX_IO_CHUNK ? static_cast<unsigned int>(MAX_IO_CHUNK) : static_cast<unsigned int>(remaining);
 
-    struct io_uring_sqe* sqe0 = io_uring_get_sqe(&ring);
+    struct io_uring_sqe* sqe0 = io_uring_get_sqe(&ctx->ring);
     io_uring_prep_read(sqe0, req->direct_slot, req->buffer + req->offset, chunk, req->file_offset + req->offset);
     sqe0->flags |= IOSQE_FIXED_FILE | IOSQE_IO_LINK;
     io_uring_sqe_set_data(sqe0, req);
 
-    struct io_uring_sqe* sqe1 = io_uring_get_sqe(&ring);
+    struct io_uring_sqe* sqe1 = io_uring_get_sqe(&ctx->ring);
     io_uring_prep_close_direct(sqe1, static_cast<unsigned>(req->direct_slot));
     io_uring_sqe_set_data(sqe1, req);
 
-    CommitLinkedSqes(2);
+    CommitLinkedSqes(ctx, 2);
     return true;
 }
 
-static bool TryScheduleLinkedReadBatchAt(IORequest* req) {
-    if (!direct_fds_supported || req->batch_slices.empty() || req->batch_slices.size() > 30) {
-        return false;
+static LinkSchedResult TryScheduleLinkedReadBatchAt(IORequest* req) {
+    RingContext* ctx = req->ctx;
+    if (!ctx->direct_slots.supported || req->batch_slices.empty() || req->batch_slices.size() > 30) {
+        return LinkSchedResult::FallbackUnlinked;
     }
     for (const auto& s : req->batch_slices) {
-        if (s.size > MAX_IO_CHUNK) return false;
+        if (s.size > MAX_IO_CHUNK) return LinkSchedResult::FallbackUnlinked;
     }
     uint32_t needed = 2 + static_cast<uint32_t>(req->batch_slices.size());
-    if (!HasSqSpaceForChain(needed)) {
-        return false;
+    if (!HasSqSpaceForChain(ctx, needed)) {
+        return LinkSchedResult::RetryLater;
     }
-    int slot = AllocateDirectSlot();
+    int slot = ctx->direct_slots.Allocate(false);
     if (slot < 0) {
-        return false;
+        return LinkSchedResult::RetryLater;
     }
     for (size_t i = 0; i < req->batch_slices.size(); ++i) {
         if (req->batch_slices[i].buffer == nullptr) {
@@ -393,8 +416,10 @@ static bool TryScheduleLinkedReadBatchAt(IORequest* req) {
                     std::free(req->batch_slices[j].buffer);
                     req->batch_slices[j].buffer = nullptr;
                 }
-                FreeDirectSlot(slot);
-                return false;
+                ctx->direct_slots.Free(slot);
+                req->saved_errno = ENOMEM;
+                req->failed_syscall = "read";
+                return LinkSchedResult::FatalOom;
             }
         }
     }
@@ -405,15 +430,16 @@ static bool TryScheduleLinkedReadBatchAt(IORequest* req) {
         io_uring_prep_read(sqes[1 + i], req->direct_slot, req->batch_slices[i].buffer, chunk, req->batch_slices[i].file_offset);
         sqes[1 + i]->flags |= IOSQE_FIXED_FILE | IOSQE_IO_HARDLINK;
     }
-    CommitLinkedSqes(needed);
-    return true;
+    CommitLinkedSqes(ctx, needed);
+    return LinkSchedResult::Scheduled;
 }
 
-static bool TryScheduleLinkedWritev(IORequest* req) {
+static LinkSchedResult TryScheduleLinkedWritev(IORequest* req) {
     uint32_t needed = req->flush_after_write ? 4 : 3;
     struct io_uring_sqe* sqes[4];
-    if (!ReserveLinkedChain(req, needed, req->open_flags, req->mode, sqes)) {
-        return false;
+    LinkSchedResult res = ReserveLinkedChain(req, needed, req->open_flags, req->mode, sqes);
+    if (res != LinkSchedResult::Scheduled) {
+        return res;
     }
     uint64_t write_offset = (req->open_flags & O_APPEND || req->file_offset == static_cast<uint64_t>(-1))
         ? static_cast<uint64_t>(-1)
@@ -424,154 +450,173 @@ static bool TryScheduleLinkedWritev(IORequest* req) {
         io_uring_prep_fsync(sqes[2], req->direct_slot, req->fsync_flags);
         sqes[2]->flags |= IOSQE_FIXED_FILE | IOSQE_IO_HARDLINK;
     }
-    CommitLinkedSqes(needed);
-    return true;
+    CommitLinkedSqes(req->ctx, needed);
+    return LinkSchedResult::Scheduled;
 }
 
-static bool TryScheduleLinkedForOpen(IORequest* req, bool* should_wait_for_direct) {
-    *should_wait_for_direct = false;
+static LinkSchedResult TryScheduleLinkedForOpen(IORequest* req) {
     if (req->stage != STAGE_OPEN || req->skip_linked) {
-        return false;
+        return LinkSchedResult::FallbackUnlinked;
     }
     switch (req->op) {
         case OP_WRITE_FILE:
-            *should_wait_for_direct = direct_fds_supported;
             return TryScheduleLinkedWrite(req);
         case OP_FSYNC:
-            *should_wait_for_direct = direct_fds_supported;
             return TryScheduleLinked3Sqe(req, STAGE_FSYNC, req->open_flags, req->mode);
         case OP_READ_FILE:
-            *should_wait_for_direct = direct_fds_supported;
             return TryScheduleLinkedReadPair1(req);
         case OP_READ_AT:
-            *should_wait_for_direct = direct_fds_supported && req->size <= MAX_IO_CHUNK;
             return TryScheduleLinkedReadAt(req);
         case OP_READ_BATCH_AT:
-            *should_wait_for_direct = direct_fds_supported && req->batch_slices.size() <= 30;
             return TryScheduleLinkedReadBatchAt(req);
         case OP_READV:
-            *should_wait_for_direct = direct_fds_supported;
             return TryScheduleLinked3Sqe(req, STAGE_READV, req->open_flags, req->mode);
         case OP_WRITEV:
-            *should_wait_for_direct = direct_fds_supported;
             return TryScheduleLinkedWritev(req);
         case OP_FALLOCATE:
-            *should_wait_for_direct = direct_fds_supported;
             return TryScheduleLinked3Sqe(req, STAGE_FALLOCATE, req->open_flags, req->mode);
         case OP_FADVISE:
-            *should_wait_for_direct = direct_fds_supported;
             return TryScheduleLinked3Sqe(req, STAGE_FADVISE, req->open_flags, req->mode);
         default:
-            return false;
+            return LinkSchedResult::FallbackUnlinked;
     }
 }
 
-static bool TryScheduleSingleSqe(IORequest* req) {
-    if (in_flight_sqes + 1 > stats.queue_depth) {
+static bool TryScheduleSingleSqe(RingContext* ctx, IORequest* req) {
+    if (ctx->in_flight_sqes + 1 > ctx->stats.queue_depth) {
         return false;
     }
-    struct io_uring_sqe* sqe = io_uring_get_sqe(&ring);
-    if (!sqe && unsubmitted_sqes > 0) {
-        FlushSubmissions();
-        sqe = io_uring_get_sqe(&ring);
+    struct io_uring_sqe* sqe = io_uring_get_sqe(&ctx->ring);
+    if (!sqe && ctx->unsubmitted_sqes > 0) {
+        FlushSubmissions(ctx);
+        sqe = io_uring_get_sqe(&ctx->ring);
     }
     if (!sqe) {
         return false;
     }
-    PrepSqeForRequest(sqe, req);
+    PrepSqeForRequest(ctx, sqe, req);
     return true;
 }
 
-static void ScheduleStage(IORequest* req) {
-    if (req->stage == STAGE_READ_DIRECT_PAIR2) {
-        if (pending_pair2_queue.empty() && TryScheduleLinkedReadPair2(req)) {
-            return;
-        }
-        pending_pair2_queue.push_back(req);
-        stats.overflow_queued++;
-        ArmPrepareHookIfNeeded();
-        return;
+static inline void RejectFatalOom(IORequest* req) {
+    RingContext* ctx = req->ctx;
+    Napi::HandleScope scope(req->env);
+    Napi::CallbackScope cb_scope(req->env, ctx->async_context);
+    req->deferred.Reject(CreateErrnoError(
+        req->env,
+        req->saved_errno ? req->saved_errno : ENOMEM,
+        req->failed_syscall ? req->failed_syscall : "read",
+        req->path,
+        req->dest_path
+    ));
+    delete req;
+    if (ctx->active_requests > 0) {
+        ctx->active_requests--;
     }
-
-    if (req->stage == STAGE_CLOSE_DIRECT || (req->stage == STAGE_STATX && req->direct_slot >= 0)) {
-        if (pending_pair2_queue.empty() && TryScheduleSingleSqe(req)) {
-            ArmPrepareHookIfNeeded();
-            return;
-        }
-        pending_pair2_queue.push_back(req);
-        stats.overflow_queued++;
-        ArmPrepareHookIfNeeded();
-        return;
-    }
-
-    if (pending_queue.empty()) {
-        bool wait_unused = false;
-        if (TryScheduleLinkedForOpen(req, &wait_unused)) {
-            return;
-        }
-        if (TryScheduleSingleSqe(req)) {
-            ArmPrepareHookIfNeeded();
-            return;
-        }
-    }
-
-    pending_queue.push_back(req);
-    stats.overflow_queued++;
-    ArmPrepareHookIfNeeded();
+    UnrefEventLoopIfIdle(ctx);
 }
 
-static void DrainPendingQueue() {
-    while (!pending_pair2_queue.empty()) {
-        IORequest* req = pending_pair2_queue.front();
-        if (req->stage == STAGE_READ_DIRECT_PAIR2) {
-            if (TryScheduleLinkedReadPair2(req)) {
-                pending_pair2_queue.pop_front();
-                continue;
-            }
-            break;
+static void ScheduleStage(IORequest* req) {
+    RingContext* ctx = req->ctx;
+    if (req->stage == STAGE_READ_DIRECT_PAIR2) {
+        if (ctx->pending_pair2_queue.empty() && TryScheduleLinkedReadPair2(req)) {
+            return;
         }
-        if (req->stage == STAGE_CLOSE_DIRECT || (req->stage == STAGE_STATX && req->direct_slot >= 0)) {
-            if (TryScheduleSingleSqe(req)) {
-                pending_pair2_queue.pop_front();
-                continue;
-            }
-            break;
-        }
-        pending_pair2_queue.pop_front();
+        ctx->pending_pair2_queue.push_back(req);
+        ctx->stats.overflow_queued++;
+        ArmPrepareHookIfNeeded(ctx);
+        return;
     }
 
-    while (!pending_queue.empty()) {
-        IORequest* req = pending_queue.front();
-        bool should_wait = false;
-        if (TryScheduleLinkedForOpen(req, &should_wait)) {
-            pending_queue.pop_front();
+    if (req->direct_slot >= 0) {
+        if (ctx->pending_pair2_queue.empty() && TryScheduleSingleSqe(ctx, req)) {
+            ArmPrepareHookIfNeeded(ctx);
+            return;
+        }
+        ctx->pending_pair2_queue.push_back(req);
+        ctx->stats.overflow_queued++;
+        ArmPrepareHookIfNeeded(ctx);
+        return;
+    }
+
+    if (ctx->pending_queue.empty()) {
+        LinkSchedResult lres = TryScheduleLinkedForOpen(req);
+        if (lres == LinkSchedResult::Scheduled) {
+            return;
+        }
+        if (lres == LinkSchedResult::FatalOom) {
+            RejectFatalOom(req);
+            return;
+        }
+        if (lres == LinkSchedResult::FallbackUnlinked && TryScheduleSingleSqe(ctx, req)) {
+            ArmPrepareHookIfNeeded(ctx);
+            return;
+        }
+    }
+
+    ctx->pending_queue.push_back(req);
+    ctx->stats.overflow_queued++;
+    ArmPrepareHookIfNeeded(ctx);
+}
+
+static void DrainPendingQueue(RingContext* ctx) {
+    while (!ctx->pending_pair2_queue.empty()) {
+        IORequest* req = ctx->pending_pair2_queue.front();
+        if (req->stage == STAGE_READ_DIRECT_PAIR2) {
+            if (TryScheduleLinkedReadPair2(req)) {
+                ctx->pending_pair2_queue.pop_front();
+                continue;
+            }
+            break;
+        }
+        if (TryScheduleSingleSqe(ctx, req)) {
+            ctx->pending_pair2_queue.pop_front();
             continue;
         }
-        if (should_wait) {
+        break;
+    }
+
+    while (!ctx->pending_queue.empty()) {
+        IORequest* req = ctx->pending_queue.front();
+        LinkSchedResult lres = TryScheduleLinkedForOpen(req);
+        if (lres == LinkSchedResult::Scheduled) {
+            ctx->pending_queue.pop_front();
+            continue;
+        }
+        if (lres == LinkSchedResult::RetryLater) {
             break;
         }
-        if (!TryScheduleSingleSqe(req)) {
+        if (lres == LinkSchedResult::FatalOom) {
+            ctx->pending_queue.pop_front();
+            RejectFatalOom(req);
+            continue;
+        }
+        if (!TryScheduleSingleSqe(ctx, req)) {
             break;
         }
-        pending_queue.pop_front();
+        ctx->pending_queue.pop_front();
     }
 }
 
 static void OnPrepareFlush(uv_prepare_t* handle) {
-    (void)handle;
-    DrainPendingQueue();
-    FlushSubmissions();
-    if (pending_queue.empty() && pending_pair2_queue.empty() && unsubmitted_sqes == 0) {
-        DisarmPrepareHookIfNeeded();
+    RingContext* ctx = static_cast<RingContext*>(handle->data);
+    if (!ctx || ctx->shutting_down) return;
+    ctx->creds_checked_this_tick = false;
+    DrainPendingQueue(ctx);
+    FlushSubmissions(ctx);
+    if (ctx->pending_queue.empty() && ctx->pending_pair2_queue.empty() && ctx->unsubmitted_sqes == 0) {
+        DisarmPrepareHookIfNeeded(ctx);
     }
 }
 
 static void OnCheckFlush(uv_check_t* handle) {
-    (void)handle;
-    DrainPendingQueue();
-    FlushSubmissions();
-    if (pending_queue.empty() && pending_pair2_queue.empty() && unsubmitted_sqes == 0) {
-        DisarmPrepareHookIfNeeded();
+    RingContext* ctx = static_cast<RingContext*>(handle->data);
+    if (!ctx || ctx->shutting_down) return;
+    ctx->creds_checked_this_tick = false;
+    DrainPendingQueue(ctx);
+    FlushSubmissions(ctx);
+    if (ctx->pending_queue.empty() && ctx->pending_pair2_queue.empty() && ctx->unsubmitted_sqes == 0) {
+        DisarmPrepareHookIfNeeded(ctx);
     }
 }
 

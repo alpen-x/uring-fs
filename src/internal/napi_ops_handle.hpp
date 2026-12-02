@@ -18,19 +18,43 @@ static inline bool ParseHandleAndInitRequest(
     }
     int fd = info[0].As<Napi::Number>().Int32Value();
     int directSlot = info[1].As<Napi::Number>().Int32Value();
-    IORequest* req = new IORequest(env, op, stage, "");
+    RingContext* ctx = GetContext(env);
+    IORequest* req = new IORequest(ctx, env, op, stage, "");
     req->fd = fd;
     req->direct_slot = directSlot;
     req->owns_descriptor = false;
+    if (!ctx || !ctx->ring_supported) {
+        req->saved_errno = EPERM;
+        req->failed_syscall = "io_uring";
+    } else if (directSlot >= 0 && !ctx->direct_slots.IsValidHandleSlot(directSlot)) {
+        req->saved_errno = EBADF;
+        req->failed_syscall = "filehandle";
+    }
     *out_req = req;
     return true;
 }
 
 static inline Napi::Value DispatchHandleRequest(IORequest* req) {
     Napi::Promise promise = req->deferred.Promise();
-    active_requests++;
-    stats.total_requests++;
-    RefEventLoopIfNeeded();
+    RingContext* ctx = req->ctx;
+    if (!ctx || !ctx->ring_supported) {
+        req->deferred.Reject(CreateErrnoError(req->env, EPERM, "io_uring", req->path));
+        delete req;
+        return promise;
+    }
+    if (req->saved_errno != 0) {
+        req->deferred.Reject(CreateErrnoError(
+            req->env,
+            req->saved_errno,
+            req->failed_syscall ? req->failed_syscall : "filehandle",
+            req->path
+        ));
+        delete req;
+        return promise;
+    }
+    ctx->active_requests++;
+    ctx->stats.total_requests++;
+    RefEventLoopIfNeeded(ctx);
     ScheduleStage(req);
     return promise;
 }
@@ -45,23 +69,20 @@ Napi::Value OpenHandleUring(const Napi::CallbackInfo& info) {
     int openFlags = (info.Length() >= 2 && info[1].IsNumber()) ? info[1].As<Napi::Number>().Int32Value() : O_RDONLY;
     mode_t mode = (info.Length() >= 3 && info[2].IsNumber()) ? static_cast<mode_t>(info[2].As<Napi::Number>().Uint32Value()) : 0666;
 
-    if (!EnsureCredentialsSafe()) {
+    RingContext* ctx = GetContext(env);
+    if (ctx) {
+        ctx->creds_checked_this_tick = false;
+    }
+    if (!EnsureCredentialsSafe(ctx)) {
         Napi::Promise::Deferred deferred = Napi::Promise::Deferred::New(env);
         deferred.Reject(CreateErrnoError(env, EPERM, "io_uring", filePath));
         return deferred.Promise();
     }
 
-    IORequest* req = new IORequest(env, OP_FH_OPEN, STAGE_OPEN, std::move(filePath));
+    IORequest* req = new IORequest(ctx, env, OP_FH_OPEN, STAGE_OPEN, std::move(filePath));
     req->open_flags = openFlags;
     req->mode = mode;
 
-    if (direct_fds_supported && direct_fd_free_list.size() > MAX_HANDLE_DIRECT_SLOTS) {
-        int slot = AllocateDirectSlot();
-        if (slot >= 0) {
-            req->direct_slot = slot;
-            req->stage = STAGE_OPEN_DIRECT;
-        }
-    }
     return DispatchHandleRequest(req);
 }
 
@@ -74,12 +95,15 @@ static inline IORequest* ParseFhRwArgs(
     char** out_data_ptr
 ) {
     Napi::Env env = info.Env();
+    if (info.Length() < 5 || !info[0].IsNumber() || !info[1].IsNumber() ||
+        !info[3].IsNumber() || !info[4].IsNumber()) {
+        Napi::TypeError::New(env, type_err_msg).ThrowAsJavaScriptException();
+        return nullptr;
+    }
     char* targetData = nullptr;
     size_t targetBufLen = 0;
-    if (info.Length() < 5 || !info[0].IsNumber() || !info[1].IsNumber() ||
-        !info[3].IsNumber() || !info[4].IsNumber() ||
-        !ExtractArrayBufferView(info[2], &targetData, &targetBufLen)) {
-        if (info.Length() >= 3 && (info[2].IsBuffer() || info[2].IsTypedArray() || info[2].IsDataView())) {
+    if (!ExtractArrayBufferView(info[2], &targetData, &targetBufLen)) {
+        if (info[2].IsBuffer() || info[2].IsTypedArray() || info[2].IsDataView()) {
             ThrowDetachedViewError(env);
         } else {
             Napi::TypeError::New(env, type_err_msg).ThrowAsJavaScriptException();
@@ -288,6 +312,20 @@ Napi::Value FhFadviseUring(const Napi::CallbackInfo& info) {
     return DispatchHandleRequest(req);
 }
 
+Napi::Value FhStatUring(const Napi::CallbackInfo& info) {
+    IORequest* req = nullptr;
+    if (!ParseHandleAndInitRequest(
+            info, 2, "Expected arguments: (fd: number, directSlot: number)",
+            OP_FH_STAT, STAGE_STATX, &req)) {
+        return info.Env().Null();
+    }
+    if (req->saved_errno == 0 && req->fd < 0) {
+        req->saved_errno = EBADF;
+        req->failed_syscall = "fstat";
+    }
+    return DispatchHandleRequest(req);
+}
+
 Napi::Value FhCloseUring(const Napi::CallbackInfo& info) {
     IORequest* req = nullptr;
     if (!ParseHandleAndInitRequest(
@@ -295,7 +333,19 @@ Napi::Value FhCloseUring(const Napi::CallbackInfo& info) {
             OP_FH_CLOSE, STAGE_CLOSE, &req)) {
         return info.Env().Null();
     }
-    req->stage = (req->direct_slot >= 0) ? STAGE_CLOSE_DIRECT : STAGE_CLOSE;
+    if (req->saved_errno == 0 && req->direct_slot >= 0) {
+        if (req->fd >= 0) {
+            int empty_fd = -1;
+            io_uring_register_files_update(&req->ctx->ring, static_cast<unsigned>(req->direct_slot), &empty_fd, 1);
+            req->ctx->direct_slots.Free(req->direct_slot);
+            req->direct_slot = -1;
+            req->stage = STAGE_CLOSE;
+        } else {
+            req->stage = STAGE_CLOSE_DIRECT;
+        }
+    } else {
+        req->stage = STAGE_CLOSE;
+    }
     req->owns_descriptor = true;
     return DispatchHandleRequest(req);
 }

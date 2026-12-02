@@ -8,6 +8,7 @@
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
+#include <cerrno>
 
 Napi::Value IsSupported(const Napi::CallbackInfo& info) {
     return Napi::Boolean::New(info.Env(), false);
@@ -41,15 +42,38 @@ Napi::Value SetOptimisticReadSize(const Napi::CallbackInfo& info) {
     return Napi::Number::New(env, static_cast<double>(clamped));
 }
 
+#ifdef URING_FS_ENABLE_FAULT_INJECTION
 Napi::Value SetFaultInjection(const Napi::CallbackInfo& info) {
     return info.Env().Undefined();
+}
+#endif
+
+Napi::Value ProbeDisallowedOpcode(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    Napi::Object out = Napi::Object::New(env);
+    out.Set("restricted", Napi::Boolean::New(env, false));
+    out.Set("blockedSocketErrno", Napi::Number::New(env, -ENOSYS));
+    return out;
+}
+
+Napi::Value SetRestrictionsConfig(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsBoolean()) {
+        Napi::TypeError::New(env, "Expected a boolean for setRestrictionsConfig").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    return Napi::Boolean::New(env, false);
 }
 
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("isSupported", Napi::Function::New(env, IsSupported));
     exports.Set("getUnsupportedReason", Napi::Function::New(env, GetUnsupportedReason));
     exports.Set("setOptimisticReadSize", Napi::Function::New(env, SetOptimisticReadSize));
+#ifdef URING_FS_ENABLE_FAULT_INJECTION
     exports.Set("setFaultInjection", Napi::Function::New(env, SetFaultInjection));
+#endif
+    exports.Set("probeDisallowedOpcode", Napi::Function::New(env, ProbeDisallowedOpcode));
+    exports.Set("setRestrictionsConfig", Napi::Function::New(env, SetRestrictionsConfig));
     return exports;
 }
 
