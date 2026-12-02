@@ -3648,5 +3648,54 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
     } finally {
       await pool.terminate();
     }
+
+    // 33E: True POSIX fd semantics for fh.stat() & fh.readv() after unlink + single-capture async stack
+    const unlinkTarget = path.join(wtDir, 'open-inode-check.txt');
+    await uringFs.writeFile(unlinkTarget, 'open-inode-payload');
+    const fhUnlink = await uringFs.open(unlinkTarget, 'r');
+    try {
+      if (uringFs.isUringSupported()) {
+        assert.ok(fhUnlink.fd >= 0, `Expected fhUnlink.fd >= 0, got ${fhUnlink.fd}`);
+      }
+      await uringFs.unlink(unlinkTarget);
+      await uringFs.writeFile(unlinkTarget, 'replacement');
+      const stUnlinked = await fhUnlink.stat();
+      assert.equal(stUnlinked.size, 18);
+      const rvEmpty = await fhUnlink.readv([Buffer.alloc(0)]);
+      assert.equal(rvEmpty.bytesRead, 0);
+
+      if (uringFs.isUringSupported() && native) {
+        await assert.rejects(() => native.fhStat(-1, -1), { code: 'EBADF' });
+        await assert.rejects(() => native.fhStat(fhUnlink.fd, 999), { code: 'EBADF' });
+      }
+    } finally {
+      await fhUnlink.close();
+    }
+
+    if (uringFs.isUringSupported()) {
+      const origCapture = Error.captureStackTrace;
+      let captureCount = 0;
+      Error.captureStackTrace = function (...args) {
+        captureCount++;
+        return origCapture.apply(this, args);
+      };
+      try {
+        async function namedCallerForStackCheck() {
+          return await uringFs.readFile(path.join(wtDir, 'no-such-file-stack.txt'));
+        }
+        await assert.rejects(
+          () => namedCallerForStackCheck(),
+          (err) => {
+            assert.equal(err.code, 'ENOENT');
+            assert.match(err.stack, /namedCallerForStackCheck/);
+            assert.doesNotMatch(err.stack, /lib[\\/]validators\.js/);
+            return true;
+          }
+        );
+        assert.equal(captureCount, 1);
+      } finally {
+        Error.captureStackTrace = origCapture;
+      }
+    }
   });
 });

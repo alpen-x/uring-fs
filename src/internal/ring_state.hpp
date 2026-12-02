@@ -461,7 +461,8 @@ inline IORequest::~IORequest() {
             io_uring_register_files_update(&ctx->ring, static_cast<unsigned>(direct_slot), &empty_fd, 1);
             ctx->direct_slots.Free(direct_slot);
             direct_slot = -1;
-        } else if (fd >= 0) {
+        }
+        if (fd >= 0) {
             close(fd);
             fd = -1;
         }

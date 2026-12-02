@@ -116,6 +116,17 @@ static inline void HandleUnlinkedOpen(
             ScheduleStage(req);
             break;
         case OP_FH_OPEN:
+            if (req->ctx->direct_slots.supported && req->ctx->direct_slots.FreeCount() > MAX_HANDLE_DIRECT_SLOTS) {
+                int slot = req->ctx->direct_slots.Allocate(true);
+                if (slot >= 0) {
+                    int uret = io_uring_register_files_update(&req->ctx->ring, static_cast<unsigned>(slot), &req->fd, 1);
+                    if (uret == 1) {
+                        req->direct_slot = slot;
+                    } else {
+                        req->ctx->direct_slots.Free(slot);
+                    }
+                }
+            }
             req->owns_descriptor = false;
             finished_requests.push_back(req);
             break;
@@ -156,10 +167,11 @@ static inline void HandleUnlinkedStatx(
     int res,
     std::vector<IORequest*>& finished_requests
 ) {
-    if (req->op == OP_STAT || req->op == OP_LSTAT) {
+    if (req->op == OP_STAT || req->op == OP_LSTAT || req->op == OP_FH_STAT) {
         if (res < 0) {
             req->saved_errno = -res;
-            req->failed_syscall = (req->op == OP_LSTAT) ? "lstat" : "stat";
+            req->failed_syscall = (req->op == OP_LSTAT) ? "lstat"
+                : (req->op == OP_FH_STAT) ? "fstat" : "stat";
         }
         finished_requests.push_back(req);
         return;

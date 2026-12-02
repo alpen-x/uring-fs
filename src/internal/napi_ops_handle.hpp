@@ -83,13 +83,6 @@ Napi::Value OpenHandleUring(const Napi::CallbackInfo& info) {
     req->open_flags = openFlags;
     req->mode = mode;
 
-    if (ctx->direct_slots.supported && ctx->direct_slots.FreeCount() > MAX_HANDLE_DIRECT_SLOTS) {
-        int slot = ctx->direct_slots.Allocate(true);
-        if (slot >= 0) {
-            req->direct_slot = slot;
-            req->stage = STAGE_OPEN_DIRECT;
-        }
-    }
     return DispatchHandleRequest(req);
 }
 
@@ -319,6 +312,20 @@ Napi::Value FhFadviseUring(const Napi::CallbackInfo& info) {
     return DispatchHandleRequest(req);
 }
 
+Napi::Value FhStatUring(const Napi::CallbackInfo& info) {
+    IORequest* req = nullptr;
+    if (!ParseHandleAndInitRequest(
+            info, 2, "Expected arguments: (fd: number, directSlot: number)",
+            OP_FH_STAT, STAGE_STATX, &req)) {
+        return info.Env().Null();
+    }
+    if (req->saved_errno == 0 && req->fd < 0) {
+        req->saved_errno = EBADF;
+        req->failed_syscall = "fstat";
+    }
+    return DispatchHandleRequest(req);
+}
+
 Napi::Value FhCloseUring(const Napi::CallbackInfo& info) {
     IORequest* req = nullptr;
     if (!ParseHandleAndInitRequest(
@@ -326,7 +333,19 @@ Napi::Value FhCloseUring(const Napi::CallbackInfo& info) {
             OP_FH_CLOSE, STAGE_CLOSE, &req)) {
         return info.Env().Null();
     }
-    req->stage = (req->direct_slot >= 0) ? STAGE_CLOSE_DIRECT : STAGE_CLOSE;
+    if (req->saved_errno == 0 && req->direct_slot >= 0) {
+        if (req->fd >= 0) {
+            int empty_fd = -1;
+            io_uring_register_files_update(&req->ctx->ring, static_cast<unsigned>(req->direct_slot), &empty_fd, 1);
+            req->ctx->direct_slots.Free(req->direct_slot);
+            req->direct_slot = -1;
+            req->stage = STAGE_CLOSE;
+        } else {
+            req->stage = STAGE_CLOSE_DIRECT;
+        }
+    } else {
+        req->stage = STAGE_CLOSE;
+    }
     req->owns_descriptor = true;
     return DispatchHandleRequest(req);
 }

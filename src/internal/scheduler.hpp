@@ -31,6 +31,8 @@ static void PrepSqeBody(struct io_uring_sqe* sqe, IORequest* req, RequestStage s
                     ? (STATX_MODE | STATX_UID | STATX_GID)
                     : STATX_TYPE;
                 io_uring_prep_statx(sqe, AT_FDCWD, req->path.c_str(), 0, mask, &req->stx);
+            } else if (req->op == OP_FH_STAT) {
+                io_uring_prep_statx(sqe, req->fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS | STATX_BTIME, &req->stx);
             } else if (req->direct_slot >= 0) {
                 io_uring_prep_statx(sqe, AT_FDCWD, req->path.c_str(), 0, STATX_SIZE | STATX_MODE, &req->stx);
             } else {

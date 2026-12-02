@@ -34,6 +34,7 @@ enum OperationType {
     OP_FH_FSYNC,
     OP_FH_FALLOCATE,
     OP_FH_FADVISE,
+    OP_FH_STAT,
     OP_FH_CLOSE,
     OP_WRITE_FILE,
     OP_COPY_FILE,

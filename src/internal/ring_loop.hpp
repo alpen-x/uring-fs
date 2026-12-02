@@ -110,6 +110,7 @@ static inline void ResolveFinishedRequests(RingContext* ctx, std::vector<IOReque
                     break;
                 case OP_STAT:
                 case OP_LSTAT:
+                case OP_FH_STAT:
                     req->deferred.Resolve(BuildStatObject(req->env, req->stx));
                     break;
                 default:

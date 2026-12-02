@@ -234,6 +234,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("fhSync", Napi::Function::New(env, FhSyncUring));
     exports.Set("fhFallocate", Napi::Function::New(env, FhFallocateUring));
     exports.Set("fhFadvise", Napi::Function::New(env, FhFadviseUring));
+    exports.Set("fhStat", Napi::Function::New(env, FhStatUring));
     exports.Set("fhClose", Napi::Function::New(env, FhCloseUring));
     exports.Set("POSIX_FADV_NORMAL", Napi::Number::New(env, POSIX_FADV_NORMAL));
     exports.Set("POSIX_FADV_RANDOM", Napi::Number::New(env, POSIX_FADV_RANDOM));
