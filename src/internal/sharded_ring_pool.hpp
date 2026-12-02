@@ -491,6 +491,7 @@ private:
         uint64_t sqes = 0;
         uint64_t submits = 0;
         uint64_t cqes = 0;
+        uint32_t in_flight_cqes = 0;
 
         while (completed < total) {
             while (cursor < total && !free_slots.empty() && io_uring_sq_space_left(&w.ring) >= 3) {
@@ -522,9 +523,15 @@ private:
                 io_uring_sqe_set_data64(s3, slot);
 
                 sqes += 3;
+                in_flight_cqes += 3;
             }
 
-            int sret = io_uring_submit_and_wait(&w.ring, 1);
+            unsigned wait_nr = (in_flight_cqes >= 12U) ? 12U : in_flight_cqes;
+            if (wait_nr == 0U) wait_nr = 1U;
+            int sret = -EINTR;
+            for (int attempt = 0; attempt < 8 && sret == -EINTR; ++attempt) {
+                sret = io_uring_submit_and_wait(&w.ring, wait_nr);
+            }
             if (sret >= 0) {
                 submits++;
             }
@@ -584,6 +591,7 @@ private:
             }
             if (count > 0) {
                 io_uring_cq_advance(&w.ring, count);
+                in_flight_cqes = (count >= in_flight_cqes) ? 0U : (in_flight_cqes - count);
             }
         }
 
@@ -623,6 +631,7 @@ private:
         uint64_t sqes = 0;
         uint64_t submits = 0;
         uint64_t cqes = 0;
+        uint32_t in_flight_cqes = 0;
         int open_flags = job->open_flags & ~O_CLOEXEC;
         bool is_append = (job->open_flags & O_APPEND) != 0;
 
@@ -675,11 +684,17 @@ private:
                 io_uring_sqe_set_data64(s_close, slot);
 
                 sqes += chain_len;
+                in_flight_cqes += chain_len;
             }
 
             if (completed >= total) break;
 
-            int sret = io_uring_submit_and_wait(&w.ring, 1);
+            unsigned wait_nr = (in_flight_cqes >= 12U) ? 12U : in_flight_cqes;
+            if (wait_nr == 0U) wait_nr = 1U;
+            int sret = -EINTR;
+            for (int attempt = 0; attempt < 8 && sret == -EINTR; ++attempt) {
+                sret = io_uring_submit_and_wait(&w.ring, wait_nr);
+            }
             if (sret >= 0) {
                 submits++;
             }
@@ -729,6 +744,7 @@ private:
             }
             if (count > 0) {
                 io_uring_cq_advance(&w.ring, count);
+                in_flight_cqes = (count >= in_flight_cqes) ? 0U : (in_flight_cqes - count);
             }
         }
 
