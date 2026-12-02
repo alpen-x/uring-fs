@@ -152,6 +152,7 @@ async function main() {
           '-std=c++17',
           '-O2',
           '-DNAPI_DISABLE_CPP_EXCEPTIONS',
+          '-DNAPI_VERSION=8',
           '-Wall',
           '-Wextra',
           '-Wconversion',
@@ -169,6 +170,12 @@ async function main() {
           const res = spawnSync('g++', [...cxxFlags, path.join(rootDir, cppFile)], { encoding: 'utf8' });
           if (res.status !== 0) {
             fail(`C++ static check failed on ${cppFile}:\n${res.stderr}`);
+          }
+          if (cppFile === 'src/addon.cc') {
+            const fiRes = spawnSync('g++', [...cxxFlags, '-DURING_FS_ENABLE_FAULT_INJECTION=1', path.join(rootDir, cppFile)], { encoding: 'utf8' });
+            if (fiRes.status !== 0) {
+              fail(`C++ fault-injection static check failed on ${cppFile}:\n${fiRes.stderr}`);
+            }
           }
         }
       }

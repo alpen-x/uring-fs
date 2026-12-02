@@ -10,14 +10,15 @@
 
 static inline Napi::Value DispatchPathRequest(IORequest* req, const std::string& dest = "") {
     Napi::Promise promise = req->deferred.Promise();
-    if (!EnsureCredentialsSafe()) {
+    RingContext* ctx = req->ctx;
+    if (!ctx || !EnsureCredentialsSafe(ctx)) {
         req->deferred.Reject(CreateErrnoError(req->env, EPERM, "io_uring", req->path, dest));
         delete req;
         return promise;
     }
-    active_requests++;
-    stats.total_requests++;
-    RefEventLoopIfNeeded();
+    ctx->active_requests++;
+    ctx->stats.total_requests++;
+    RefEventLoopIfNeeded(ctx);
     ScheduleStage(req);
     return promise;
 }
@@ -33,7 +34,7 @@ static inline Napi::Value SubmitSinglePathOp(
         return env.Null();
     }
     std::string filePath = info[0].As<Napi::String>().Utf8Value();
-    return DispatchPathRequest(new IORequest(env, op, stage, std::move(filePath)));
+    return DispatchPathRequest(new IORequest(GetContext(env), env, op, stage, std::move(filePath)));
 }
 
 static inline Napi::Value SubmitDualPathOp(
@@ -49,7 +50,7 @@ static inline Napi::Value SubmitDualPathOp(
     }
     std::string firstPath = info[0].As<Napi::String>().Utf8Value();
     std::string secondPath = info[1].As<Napi::String>().Utf8Value();
-    IORequest* req = new IORequest(env, op, stage, std::move(firstPath));
+    IORequest* req = new IORequest(GetContext(env), env, op, stage, std::move(firstPath));
     req->dest_path = secondPath;
     return DispatchPathRequest(req, secondPath);
 }
@@ -143,8 +144,9 @@ Napi::Value ReadFileUring(const Napi::CallbackInfo& info) {
         Napi::TypeError::New(env, "The 'path' argument must be a string").ThrowAsJavaScriptException();
         return env.Null();
     }
+    RingContext* ctx = GetContext(env);
     std::string filePath = info[0].As<Napi::String>().Utf8Value();
-    size_t optimisticSize = default_optimistic_read_size;
+    size_t optimisticSize = ctx ? ctx->default_optimistic_read_size : DEFAULT_OPTIMISTIC_READ_SIZE;
     if (info.Length() >= 2 && info[1].IsNumber()) {
         int64_t val = info[1].As<Napi::Number>().Int64Value();
         if (val <= 0) {
@@ -156,7 +158,7 @@ Napi::Value ReadFileUring(const Napi::CallbackInfo& info) {
         }
     }
 
-    IORequest* req = new IORequest(env, OP_READ_FILE, STAGE_OPEN, std::move(filePath));
+    IORequest* req = new IORequest(ctx, env, OP_READ_FILE, STAGE_OPEN, std::move(filePath));
     req->open_flags = O_RDONLY;
     req->optimistic_read_size = optimisticSize;
     return DispatchPathRequest(req);
@@ -180,7 +182,7 @@ Napi::Value ReadAtUring(const Napi::CallbackInfo& info) {
         return env.Null();
     }
 
-    IORequest* req = new IORequest(env, OP_READ_AT, STAGE_OPEN, std::move(filePath));
+    IORequest* req = new IORequest(GetContext(env), env, OP_READ_AT, STAGE_OPEN, std::move(filePath));
     req->open_flags = O_RDONLY;
     req->file_offset = static_cast<uint64_t>(fileOffsetVal);
     req->size = static_cast<size_t>(lengthVal);
@@ -194,15 +196,20 @@ Napi::Value SetOptimisticReadSize(const Napi::CallbackInfo& info) {
         Napi::TypeError::New(env, "Expected a non-negative number of bytes").ThrowAsJavaScriptException();
         return env.Null();
     }
+    RingContext* ctx = GetContext(env);
     int64_t val = info[0].As<Napi::Number>().Int64Value();
+    size_t next_size = 0;
     if (val <= 0) {
-        default_optimistic_read_size = 0;
+        next_size = 0;
     } else if (static_cast<uint64_t>(val) > MAX_IO_CHUNK) {
-        default_optimistic_read_size = static_cast<size_t>(MAX_IO_CHUNK);
+        next_size = static_cast<size_t>(MAX_IO_CHUNK);
     } else {
-        default_optimistic_read_size = static_cast<size_t>(val);
+        next_size = static_cast<size_t>(val);
     }
-    return Napi::Number::New(env, static_cast<double>(default_optimistic_read_size));
+    if (ctx) {
+        ctx->default_optimistic_read_size = next_size;
+    }
+    return Napi::Number::New(env, static_cast<double>(next_size));
 }
 
 Napi::Value WriteFileUring(const Napi::CallbackInfo& info) {
@@ -226,7 +233,7 @@ Napi::Value WriteFileUring(const Napi::CallbackInfo& info) {
     mode_t mode = (info.Length() >= 4 && info[3].IsNumber()) ? static_cast<mode_t>(info[3].As<Napi::Number>().Uint32Value()) : 0666;
     bool flushAfterWrite = (info.Length() >= 5 && info[4].IsBoolean()) && info[4].As<Napi::Boolean>().Value();
 
-    IORequest* req = new IORequest(env, OP_WRITE_FILE, STAGE_OPEN, std::move(filePath));
+    IORequest* req = new IORequest(GetContext(env), env, OP_WRITE_FILE, STAGE_OPEN, std::move(filePath));
     req->open_flags = openFlags;
     req->mode = mode;
     req->flush_after_write = flushAfterWrite;
@@ -252,7 +259,7 @@ Napi::Value CopyFileUring(const Napi::CallbackInfo& info) {
     std::string destPath = info[1].As<Napi::String>().Utf8Value();
     int copyFlags = (info.Length() >= 3 && info[2].IsNumber()) ? info[2].As<Napi::Number>().Int32Value() : 0;
 
-    IORequest* req = new IORequest(env, OP_COPY_FILE, STAGE_OPEN, std::move(srcPath));
+    IORequest* req = new IORequest(GetContext(env), env, OP_COPY_FILE, STAGE_OPEN, std::move(srcPath));
     req->dest_path = destPath;
     req->open_flags = O_RDONLY;
     req->copy_flags = copyFlags;
@@ -280,7 +287,7 @@ Napi::Value AccessUring(const Napi::CallbackInfo& info) {
         deferred.Reject(CreateErrnoError(env, EINVAL, "access", filePath));
         return deferred.Promise();
     }
-    IORequest* req = new IORequest(env, OP_ACCESS, STAGE_STATX, std::move(filePath));
+    IORequest* req = new IORequest(GetContext(env), env, OP_ACCESS, STAGE_STATX, std::move(filePath));
     req->access_mode = mode;
     return DispatchPathRequest(req);
 }
@@ -301,7 +308,7 @@ Napi::Value MkdirUring(const Napi::CallbackInfo& info) {
     }
     std::string dirPath = info[0].As<Napi::String>().Utf8Value();
     mode_t mode = (info.Length() >= 2 && info[1].IsNumber()) ? static_cast<mode_t>(info[1].As<Napi::Number>().Uint32Value()) : 0777;
-    IORequest* req = new IORequest(env, OP_MKDIR, STAGE_MKDIR, std::move(dirPath));
+    IORequest* req = new IORequest(GetContext(env), env, OP_MKDIR, STAGE_MKDIR, std::move(dirPath));
     req->mode = mode;
     return DispatchPathRequest(req);
 }
@@ -327,7 +334,7 @@ Napi::Value FsyncUring(const Napi::CallbackInfo& info) {
     std::string filePath = info[0].As<Napi::String>().Utf8Value();
     bool datasyncOnly = (info.Length() >= 2 && info[1].IsBoolean() && info[1].As<Napi::Boolean>().Value());
 
-    IORequest* req = new IORequest(env, OP_FSYNC, STAGE_OPEN, std::move(filePath));
+    IORequest* req = new IORequest(GetContext(env), env, OP_FSYNC, STAGE_OPEN, std::move(filePath));
     req->open_flags = O_RDONLY;
     req->fsync_flags = datasyncOnly ? IORING_FSYNC_DATASYNC : 0;
     return DispatchPathRequest(req);
@@ -377,7 +384,7 @@ Napi::Value ReadBatchAtUring(const Napi::CallbackInfo& info) {
         slices.push_back({ static_cast<uint64_t>(off), static_cast<size_t>(len), 0, nullptr });
     }
 
-    IORequest* req = new IORequest(env, OP_READ_BATCH_AT, STAGE_OPEN, std::move(filePath));
+    IORequest* req = new IORequest(GetContext(env), env, OP_READ_BATCH_AT, STAGE_OPEN, std::move(filePath));
     req->open_flags = O_RDONLY;
     req->batch_slices = std::move(slices);
     return DispatchPathRequest(req);
@@ -398,7 +405,7 @@ Napi::Value ReadvUring(const Napi::CallbackInfo& info) {
     }
     int64_t position = (info.Length() >= 3 && info[2].IsNumber()) ? info[2].As<Napi::Number>().Int64Value() : -1;
 
-    IORequest* req = new IORequest(env, OP_READV, STAGE_OPEN, std::move(filePath));
+    IORequest* req = new IORequest(GetContext(env), env, OP_READV, STAGE_OPEN, std::move(filePath));
     req->open_flags = O_RDONLY;
     req->file_offset = position >= 0 ? static_cast<uint64_t>(position) : 0;
     if (!PopulateIovecs(env, bufs, req)) {
@@ -427,7 +434,7 @@ Napi::Value WritevUring(const Napi::CallbackInfo& info) {
     mode_t mode = (info.Length() >= 5 && info[4].IsNumber()) ? static_cast<mode_t>(info[4].As<Napi::Number>().Uint32Value()) : 0666;
     bool flush = (info.Length() >= 6 && info[5].IsBoolean()) && info[5].As<Napi::Boolean>().Value();
 
-    IORequest* req = new IORequest(env, OP_WRITEV, STAGE_OPEN, std::move(filePath));
+    IORequest* req = new IORequest(GetContext(env), env, OP_WRITEV, STAGE_OPEN, std::move(filePath));
     req->open_flags = openFlags;
     req->mode = mode;
     req->flush_after_write = flush;
@@ -452,7 +459,7 @@ Napi::Value FallocateUring(const Napi::CallbackInfo& info) {
     int64_t length = info[2].As<Napi::Number>().Int64Value();
     int mode = (info.Length() >= 4 && info[3].IsNumber()) ? info[3].As<Napi::Number>().Int32Value() : 0;
 
-    IORequest* req = new IORequest(env, OP_FALLOCATE, STAGE_OPEN, std::move(filePath));
+    IORequest* req = new IORequest(GetContext(env), env, OP_FALLOCATE, STAGE_OPEN, std::move(filePath));
     req->open_flags = O_RDWR | O_CREAT;
     req->mode = 0666;
     req->file_offset = offset >= 0 ? static_cast<uint64_t>(offset) : 0;
@@ -472,7 +479,7 @@ Napi::Value FadviseUring(const Napi::CallbackInfo& info) {
     int64_t length = info[2].As<Napi::Number>().Int64Value();
     int advice = info[3].As<Napi::Number>().Int32Value();
 
-    IORequest* req = new IORequest(env, OP_FADVISE, STAGE_OPEN, std::move(filePath));
+    IORequest* req = new IORequest(GetContext(env), env, OP_FADVISE, STAGE_OPEN, std::move(filePath));
     req->open_flags = O_RDONLY;
     req->mode = 0666;
     req->file_offset = offset >= 0 ? static_cast<uint64_t>(offset) : 0;

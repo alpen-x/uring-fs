@@ -9,15 +9,21 @@
 #include "internal/napi_ops_handle.hpp"
 
 Napi::Value IsSupported(const Napi::CallbackInfo& info) {
-    return Napi::Boolean::New(info.Env(), ring_supported);
+    RingContext* ctx = GetContext(info.Env());
+    return Napi::Boolean::New(info.Env(), ctx && ctx->ring_supported);
 }
 
 Napi::Value GetUnsupportedReason(const Napi::CallbackInfo& info) {
-    return Napi::String::New(info.Env(), unsupported_reason);
+    RingContext* ctx = GetContext(info.Env());
+    return Napi::String::New(info.Env(), ctx ? ctx->unsupported_reason : std::string("Context uninitialized"));
 }
 
+#ifdef URING_FS_ENABLE_FAULT_INJECTION
 Napi::Value SetFaultInjection(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
+    RingContext* ctx = GetContext(env);
+    if (!ctx) return env.Null();
+
     FaultInjectionConfig next;
     if (info.Length() >= 1 && !info[0].IsNull() && !info[0].IsUndefined()) {
         if (!info[0].IsObject()) {
@@ -25,53 +31,45 @@ Napi::Value SetFaultInjection(const Napi::CallbackInfo& info) {
             return env.Null();
         }
         Napi::Object opts = info[0].As<Napi::Object>();
-        if (opts.Has("nextCqe1Errno")) {
-            Napi::Value v = opts.Get("nextCqe1Errno");
+        auto get_int = [&](const char* key, int& out_val) -> bool {
+            if (!opts.Has(key)) return !env.IsExceptionPending();
+            if (env.IsExceptionPending()) return false;
+            Napi::Value v = opts.Get(key);
+            if (env.IsExceptionPending()) return false;
             if (v.IsNumber()) {
                 int32_t val = v.As<Napi::Number>().Int32Value();
-                next.next_cqe1_errno = val > 0 ? val : 0;
+                out_val = val > 0 ? val : 0;
             }
-        }
-        if (opts.Has("nextWriteShortBytes")) {
-            Napi::Value v = opts.Get("nextWriteShortBytes");
-            if (v.IsNumber()) {
-                int32_t val = v.As<Napi::Number>().Int32Value();
-                next.next_write_short_bytes = val > 0 ? val : 0;
-            }
+            return !env.IsExceptionPending();
+        };
+        if (!get_int("nextCqe1Errno", next.next_cqe1_errno) ||
+            !get_int("nextWriteShortBytes", next.next_write_short_bytes) ||
+            !get_int("nextPair2ShortBytes", next.next_pair2_short_bytes) ||
+            !get_int("nextReadAtShortBytes", next.next_read_at_short_bytes)) {
+            return env.Undefined();
         }
         if (opts.Has("nextWriteZero")) {
+            if (env.IsExceptionPending()) return env.Undefined();
             Napi::Value v = opts.Get("nextWriteZero");
+            if (env.IsExceptionPending()) return env.Undefined();
             if (v.IsBoolean()) {
                 next.next_write_zero = v.As<Napi::Boolean>().Value();
             }
         }
-        if (opts.Has("nextPair2ShortBytes")) {
-            Napi::Value v = opts.Get("nextPair2ShortBytes");
-            if (v.IsNumber()) {
-                int32_t val = v.As<Napi::Number>().Int32Value();
-                next.next_pair2_short_bytes = val > 0 ? val : 0;
-            }
-        }
-        if (opts.Has("nextReadAtShortBytes")) {
-            Napi::Value v = opts.Get("nextReadAtShortBytes");
-            if (v.IsNumber()) {
-                int32_t val = v.As<Napi::Number>().Int32Value();
-                next.next_read_at_short_bytes = val > 0 ? val : 0;
-            }
-        }
     }
     next.UpdateActive();
-    fault_injection = next;
+    ctx->fault_injection = next;
 
     Napi::Object out = Napi::Object::New(env);
-    out.Set("active", Napi::Boolean::New(env, fault_injection.active));
-    out.Set("nextCqe1Errno", Napi::Number::New(env, fault_injection.next_cqe1_errno));
-    out.Set("nextWriteShortBytes", Napi::Number::New(env, fault_injection.next_write_short_bytes));
-    out.Set("nextWriteZero", Napi::Boolean::New(env, fault_injection.next_write_zero));
-    out.Set("nextPair2ShortBytes", Napi::Number::New(env, fault_injection.next_pair2_short_bytes));
-    out.Set("nextReadAtShortBytes", Napi::Number::New(env, fault_injection.next_read_at_short_bytes));
+    out.Set("active", Napi::Boolean::New(env, ctx->fault_injection.active));
+    out.Set("nextCqe1Errno", Napi::Number::New(env, ctx->fault_injection.next_cqe1_errno));
+    out.Set("nextWriteShortBytes", Napi::Number::New(env, ctx->fault_injection.next_write_short_bytes));
+    out.Set("nextWriteZero", Napi::Boolean::New(env, ctx->fault_injection.next_write_zero));
+    out.Set("nextPair2ShortBytes", Napi::Number::New(env, ctx->fault_injection.next_pair2_short_bytes));
+    out.Set("nextReadAtShortBytes", Napi::Number::New(env, ctx->fault_injection.next_read_at_short_bytes));
     return out;
 }
+#endif
 
 Napi::Value SetRestrictionsConfig(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
@@ -79,201 +77,131 @@ Napi::Value SetRestrictionsConfig(const Napi::CallbackInfo& info) {
         Napi::TypeError::New(env, "Expected a boolean for setRestrictionsConfig").ThrowAsJavaScriptException();
         return env.Null();
     }
+    RingContext* ctx = GetContext(env);
+    if (!ctx) return Napi::Boolean::New(env, false);
+
     bool next_val = info[0].As<Napi::Boolean>().Value();
-    if (restrictions_enabled_config != next_val || (ring_supported && ring_restrictions_supported != next_val)) {
-        restrictions_enabled_config = next_val;
-        if (ring_supported) {
-            ReinitIdleRing(false);
+    if (ctx->restrictions_enabled_config != next_val || (ctx->ring_supported && ctx->ring_restrictions_supported != next_val)) {
+        ctx->restrictions_enabled_config = next_val;
+        if (ctx->ring_supported) {
+            if (!ReinitIdleRing(ctx, false)) {
+                ctx->restrictions_enabled_config = ctx->ring_restrictions_supported;
+            }
         }
     }
-    return Napi::Boolean::New(env, ring_restrictions_supported);
+    return Napi::Boolean::New(env, ctx->ring_restrictions_supported);
 }
 
 Napi::Value ProbeDisallowedOpcode(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
+    RingContext* ctx = GetContext(env);
     Napi::Object out = Napi::Object::New(env);
-    if (!ring_supported) {
+    if (!ctx || !ctx->ring_supported) {
         out.Set("restricted", Napi::Boolean::New(env, false));
         out.Set("blockedSocketErrno", Napi::Number::New(env, -ENOSYS));
         return out;
     }
-
-    if (unsubmitted_sqes > 0) {
-        FlushSubmissions();
-    }
-
-    static constexpr uint8_t PROBE_OP_SOCKET = 45;
-    struct io_uring_sqe* sqe = io_uring_get_sqe(&ring);
-    if (!sqe) {
-        out.Set("restricted", Napi::Boolean::New(env, false));
-        out.Set("blockedSocketErrno", Napi::Number::New(env, -EAGAIN));
-        return out;
-    }
-
-    io_uring_prep_rw(PROBE_OP_SOCKET, sqe, AF_UNSPEC, nullptr, static_cast<unsigned>(0), static_cast<__u64>(SOCK_STREAM));
-
-    int res = -EIO;
-    if (in_flight_sqes == 0 && io_uring_cq_ready(&ring) == 0) {
-        io_uring_sqe_set_data64(sqe, 0ULL);
-        int sub_ret = io_uring_submit_and_wait(&ring, 1);
-        if (sub_ret < 0) {
-            out.Set("restricted", Napi::Boolean::New(env, false));
-            out.Set("blockedSocketErrno", Napi::Number::New(env, sub_ret));
-            return out;
-        }
-        struct io_uring_cqe* cqe = nullptr;
-        int wait_ret = io_uring_wait_cqe(&ring, &cqe);
-        if (wait_ret == 0 && cqe != nullptr) {
-            res = cqe->res;
-            io_uring_cqe_seen(&ring, cqe);
-        } else if (wait_ret < 0) {
-            res = wait_ret;
-        }
-    } else {
-        probe_pending = true;
-        probe_last_res = -EIO;
-        io_uring_sqe_set_data64(sqe, PROBE_SENTINEL_DATA);
-        in_flight_sqes++;
-        int sub_ret = io_uring_submit_and_wait(&ring, 1);
-        if (sub_ret < 0) {
-            probe_pending = false;
-            if (in_flight_sqes > 0) in_flight_sqes--;
-            out.Set("restricted", Napi::Boolean::New(env, false));
-            out.Set("blockedSocketErrno", Napi::Number::New(env, sub_ret));
-            return out;
-        }
-        bool prev_in_poll = in_poll_callback;
-        in_poll_callback = false;
-        for (int tries = 0; tries < 1024 && probe_pending; ++tries) {
-            ProcessCompletions();
-            if (probe_pending) {
-                struct io_uring_cqe* wait_cqe = nullptr;
-                int wret = io_uring_wait_cqe(&ring, &wait_cqe);
-                if (wret < 0 && wret != -EINTR) {
-                    break;
-                }
-            }
-        }
-        in_poll_callback = prev_in_poll;
-        if (probe_pending) {
-            probe_pending = false;
-        } else {
-            res = probe_last_res;
-        }
-    }
-
-    out.Set("restricted", Napi::Boolean::New(env, res == -EACCES));
-    out.Set("blockedSocketErrno", Napi::Number::New(env, res));
+    out.Set("restricted", Napi::Boolean::New(env, ctx->cached_probe_restricted));
+    out.Set("blockedSocketErrno", Napi::Number::New(env, ctx->cached_probe_errno));
     return out;
 }
 
 Napi::Value GetRingStats(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
+    RingContext* ctx = GetContext(env);
     Napi::Object obj = Napi::Object::New(env);
-    obj.Set("supported", Napi::Boolean::New(env, ring_supported));
-    obj.Set("queueDepth", Napi::Number::New(env, stats.queue_depth));
-    obj.Set("activeRequests", Napi::Number::New(env, static_cast<double>(active_requests)));
-    obj.Set("inFlightSqes", Napi::Number::New(env, in_flight_sqes));
-    obj.Set("pendingOverflowQueue", Napi::Number::New(env, static_cast<double>(pending_queue.size() + pending_pair2_queue.size())));
-    obj.Set("totalRequests", Napi::Number::New(env, static_cast<double>(stats.total_requests)));
-    obj.Set("totalSqesPrepared", Napi::Number::New(env, static_cast<double>(stats.total_sqes_prepared)));
-    obj.Set("totalSubmitSyscalls", Napi::Number::New(env, static_cast<double>(stats.total_submit_syscalls)));
-    obj.Set("totalCqesReaped", Napi::Number::New(env, static_cast<double>(stats.total_cqes_reaped)));
-    obj.Set("peakInFlight", Napi::Number::New(env, static_cast<double>(stats.peak_in_flight)));
-    obj.Set("overflowQueued", Napi::Number::New(env, static_cast<double>(stats.overflow_queued)));
-    obj.Set("credentialResets", Napi::Number::New(env, static_cast<double>(stats.credential_resets)));
-    obj.Set("optimisticReadSize", Napi::Number::New(env, static_cast<double>(default_optimistic_read_size)));
-    obj.Set("directFdsSupported", Napi::Boolean::New(env, direct_slots.supported));
+    if (!ctx) return obj;
+
+    obj.Set("supported", Napi::Boolean::New(env, ctx->ring_supported));
+    obj.Set("queueDepth", Napi::Number::New(env, ctx->stats.queue_depth));
+    obj.Set("activeRequests", Napi::Number::New(env, static_cast<double>(ctx->active_requests)));
+    obj.Set("inFlightSqes", Napi::Number::New(env, ctx->in_flight_sqes));
+    obj.Set("pendingOverflowQueue", Napi::Number::New(env, static_cast<double>(ctx->pending_queue.size() + ctx->pending_pair2_queue.size())));
+    obj.Set("totalRequests", Napi::Number::New(env, static_cast<double>(ctx->stats.total_requests)));
+    obj.Set("totalSqesPrepared", Napi::Number::New(env, static_cast<double>(ctx->stats.total_sqes_prepared)));
+    obj.Set("totalSubmitSyscalls", Napi::Number::New(env, static_cast<double>(ctx->stats.total_submit_syscalls)));
+    obj.Set("totalCqesReaped", Napi::Number::New(env, static_cast<double>(ctx->stats.total_cqes_reaped)));
+    obj.Set("peakInFlight", Napi::Number::New(env, static_cast<double>(ctx->stats.peak_in_flight)));
+    obj.Set("overflowQueued", Napi::Number::New(env, static_cast<double>(ctx->stats.overflow_queued)));
+    obj.Set("credentialResets", Napi::Number::New(env, static_cast<double>(ctx->stats.credential_resets)));
+    obj.Set("optimisticReadSize", Napi::Number::New(env, static_cast<double>(ctx->default_optimistic_read_size)));
+    obj.Set("directFdsSupported", Napi::Boolean::New(env, ctx->direct_slots.supported));
     obj.Set("directFdTableSize", Napi::Number::New(env, DIRECT_FD_TABLE_SIZE));
-    obj.Set("directFdsInUse", Napi::Number::New(env, static_cast<double>(direct_slots.InUse())));
-    obj.Set("restrictionsSupported", Napi::Boolean::New(env, ring_restrictions_supported));
-    obj.Set("allowedOpcodesCount", Napi::Number::New(env, restricted_opcodes_count));
-    obj.Set("cqSize", Napi::Number::New(env, (ring_supported && ring.cq.kring_entries) ? static_cast<double>(*ring.cq.kring_entries) : 0.0));
-    obj.Set("cqOverflows", Napi::Number::New(env, static_cast<double>(stats.cq_overflows)));
+    obj.Set("directFdsInUse", Napi::Number::New(env, static_cast<double>(ctx->direct_slots.InUse())));
+    obj.Set("restrictionsSupported", Napi::Boolean::New(env, ctx->ring_restrictions_supported));
+    obj.Set("allowedOpcodesCount", Napi::Number::New(env, ctx->restricted_opcodes_count));
+    obj.Set("cqSize", Napi::Number::New(env, (ctx->ring_supported && ctx->ring.cq.kring_entries) ? static_cast<double>(*ctx->ring.cq.kring_entries) : 0.0));
+    obj.Set("cqOverflows", Napi::Number::New(env, static_cast<double>(ctx->stats.cq_overflows)));
     return obj;
 }
 
-static void CleanupModule(void* arg) {
-    if (handles_initialized) {
-        DisarmPrepareHookIfNeeded();
-        uv_close(reinterpret_cast<uv_handle_t*>(&prepare_handle), nullptr);
-        uv_close(reinterpret_cast<uv_handle_t*>(&check_handle), nullptr);
-        ClosePollHandle();
-        handles_initialized = false;
+static void AsyncCleanupModule(napi_async_cleanup_hook_handle handle, void* arg) {
+    RingContext* ctx = static_cast<RingContext*>(arg);
+    if (ctx) {
+        ctx->Shutdown(ctx->napi_env_raw, handle);
+    } else {
+        napi_remove_async_cleanup_hook(handle);
     }
-    if (ring_supported) {
-        io_uring_queue_exit(&ring);
-        ring_supported = false;
-    }
-    pending_pair2_queue.clear();
-    pending_queue.clear();
-    while (live_requests_head != nullptr) {
-        delete live_requests_head;
-    }
-    if (async_context != nullptr && arg != nullptr) {
-        napi_async_destroy(static_cast<napi_env>(arg), async_context);
-        async_context = nullptr;
-    }
-    active_requests = 0;
-    in_flight_sqes = 0;
-    unsubmitted_sqes = 0;
-    unadvanced_cqes = 0;
-    probe_pending = false;
-    fault_injection = FaultInjectionConfig{};
-    optimistic_pool.Clear();
-    direct_slots.Reset();
-    ring_restrictions_supported = false;
-    restricted_opcodes_count = 0;
-    creds_checked_this_tick = false;
 }
 
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
-    if (!handles_initialized && !ring_supported && unsupported_reason.empty()) {
-#ifdef __GLIBC__
-        mallopt(M_MMAP_THRESHOLD, 4 * 1024 * 1024);
-#endif
-        const char* env_restr = std::getenv("URING_FS_RESTRICTIONS");
-        if (env_restr != nullptr && std::strcmp(env_restr, "0") == 0) {
-            restrictions_enabled_config = false;
-        }
+    RingContext* ctx = new RingContext();
+    ctx->napi_env_raw = env;
+    env.SetInstanceData<RingContext>(ctx);
 
-        const uint32_t depth_attempts[] = { DEFAULT_QUEUE_DEPTH, MID_QUEUE_DEPTH, FALLBACK_QUEUE_DEPTH };
-        uint32_t depth = DEFAULT_QUEUE_DEPTH;
-        int ret = -EINVAL;
-        for (uint32_t candidate : depth_attempts) {
-            depth = candidate;
-            ret = InitRingWithRestrictionsAndBestFlags(depth, &ring);
-            if (ret == 0) {
-                break;
-            }
-        }
+    const char* env_restr = std::getenv("URING_FS_RESTRICTIONS");
+    if (env_restr != nullptr && std::strcmp(env_restr, "0") == 0) {
+        ctx->restrictions_enabled_config = false;
+    }
 
-        if (ret < 0) {
-            ring_supported = false;
-            unsupported_reason = std::string(uv_strerror(ret)) + " (errno " + std::to_string(-ret) + ")";
+    const uint32_t depth_attempts[] = { DEFAULT_QUEUE_DEPTH, MID_QUEUE_DEPTH, FALLBACK_QUEUE_DEPTH };
+    uint32_t depth = DEFAULT_QUEUE_DEPTH;
+    int ret = -EINVAL;
+    for (uint32_t candidate : depth_attempts) {
+        depth = candidate;
+        ret = InitRingWithRestrictionsAndBestFlags(ctx, depth);
+        if (ret == 0) {
+            break;
+        }
+    }
+
+    if (ret < 0) {
+        ctx->ring_supported = false;
+        ctx->unsupported_reason = std::string(uv_strerror(ret)) + " (errno " + std::to_string(-ret) + ")";
+    } else {
+        uv_loop_t* uv_loop = nullptr;
+        if (napi_get_uv_event_loop(env, &uv_loop) != napi_ok || uv_loop == nullptr) {
+            io_uring_queue_exit(&ctx->ring);
+            ctx->direct_slots.Reset();
+            ctx->ring_supported = false;
+            ctx->unsupported_reason = "Failed to acquire libuv event loop";
         } else {
-            ring_supported = true;
-            stats.queue_depth = depth;
-            ring_euid = geteuid();
-            ring_egid = getegid();
+            ctx->ring_supported = true;
+            ctx->stats.queue_depth = depth;
+            ctx->ring_euid = geteuid();
+            ctx->ring_egid = getegid();
+            ctx->loop = uv_loop;
 
-            uv_loop_t* loop;
-            napi_get_uv_event_loop(env, &loop);
+            ctx->poll_refd = false;
+            InitPollHandle(ctx);
 
-            poll_refd = false;
-            InitPollHandle(loop);
+            ctx->prepare_handle = new uv_prepare_t();
+            ctx->prepare_handle->data = ctx;
+            uv_prepare_init(uv_loop, ctx->prepare_handle);
+            uv_unref(reinterpret_cast<uv_handle_t*>(ctx->prepare_handle));
 
-            uv_prepare_init(loop, &prepare_handle);
-            uv_unref(reinterpret_cast<uv_handle_t*>(&prepare_handle));
+            ctx->check_handle = new uv_check_t();
+            ctx->check_handle->data = ctx;
+            uv_check_init(uv_loop, ctx->check_handle);
+            uv_unref(reinterpret_cast<uv_handle_t*>(ctx->check_handle));
+            ctx->flush_hooks_active = false;
 
-            uv_check_init(loop, &check_handle);
-            uv_unref(reinterpret_cast<uv_handle_t*>(&check_handle));
-            flush_hooks_active = false;
+            if (napi_async_init(env, exports, Napi::String::New(env, "uring-fs"), &ctx->async_context) != napi_ok) {
+                ctx->async_context = nullptr;
+            }
 
-            napi_async_init(env, exports, Napi::String::New(env, "uring-fs"), &async_context);
-
-            handles_initialized = true;
-            napi_add_env_cleanup_hook(env, CleanupModule, static_cast<napi_env>(env));
+            ctx->handles_initialized = true;
+            napi_add_async_cleanup_hook(env, AsyncCleanupModule, ctx, nullptr);
         }
     }
 
@@ -316,9 +244,12 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("isSupported", Napi::Function::New(env, IsSupported));
     exports.Set("getUnsupportedReason", Napi::Function::New(env, GetUnsupportedReason));
     exports.Set("getRingStats", Napi::Function::New(env, GetRingStats));
+#ifdef URING_FS_ENABLE_FAULT_INJECTION
     exports.Set("setFaultInjection", Napi::Function::New(env, SetFaultInjection));
+#endif
     exports.Set("probeDisallowedOpcode", Napi::Function::New(env, ProbeDisallowedOpcode));
     exports.Set("setRestrictionsConfig", Napi::Function::New(env, SetRestrictionsConfig));
+
     return exports;
 }
 

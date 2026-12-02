@@ -3,6 +3,20 @@
 
 #include "uring_compat.hpp"
 
+struct RingContext;
+
+enum class LinkSchedResult {
+    Scheduled,
+    RetryLater,
+    FallbackUnlinked,
+    FatalOom
+};
+
+struct ReapedCqe {
+    uint64_t data;
+    int32_t res;
+};
+
 enum OperationType {
     OP_READ_FILE,
     OP_READ_AT,
@@ -68,6 +82,7 @@ struct BatchSlice {
 };
 
 struct IORequest {
+    RingContext* ctx;
     Napi::Env env;
     Napi::Promise::Deferred deferred;
     OperationType op;
@@ -128,7 +143,7 @@ struct IORequest {
     IORequest* prev_live = nullptr;
     IORequest* next_live = nullptr;
 
-    inline IORequest(Napi::Env e, OperationType o, RequestStage initial_stage, std::string p);
+    inline IORequest(RingContext* c, Napi::Env e, OperationType o, RequestStage initial_stage, std::string p);
 
     IORequest(const IORequest&) = delete;
     IORequest& operator=(const IORequest&) = delete;

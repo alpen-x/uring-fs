@@ -139,12 +139,37 @@ static constexpr uint8_t ALLOWED_URING_FS_OPCODES[] = {
 static constexpr uint32_t ALLOWED_URING_FS_OPCODES_COUNT =
     static_cast<uint32_t>(sizeof(ALLOWED_URING_FS_OPCODES) / sizeof(ALLOWED_URING_FS_OPCODES[0]));
 
+static constexpr uint8_t ALLOWED_URING_FS_OPCODES_510[] = {
+    IORING_OP_NOP,
+    IORING_OP_READV,
+    IORING_OP_WRITEV,
+    IORING_OP_FSYNC,
+    IORING_OP_READ_FIXED,
+    IORING_OP_WRITE_FIXED,
+    IORING_OP_ASYNC_CANCEL,
+    IORING_OP_FALLOCATE,
+    IORING_OP_OPENAT,
+    IORING_OP_CLOSE,
+    IORING_OP_FILES_UPDATE,
+    IORING_OP_STATX,
+    IORING_OP_READ,
+    IORING_OP_WRITE,
+    IORING_OP_FADVISE,
+    IORING_OP_OPENAT2,
+    IORING_OP_SPLICE,
+    IORING_OP_RENAMEAT,
+    IORING_OP_UNLINKAT,
+};
+
+static constexpr uint32_t ALLOWED_URING_FS_OPCODES_510_COUNT =
+    static_cast<uint32_t>(sizeof(ALLOWED_URING_FS_OPCODES_510) / sizeof(ALLOWED_URING_FS_OPCODES_510[0]));
+
 // Initializes io_uring using progressive modern kernel flags (CQSIZE 4x + SINGLE_ISSUER +
 // COOP_TASKRUN + TASKRUN_FLAG) when supported, gracefully falling back on older kernels.
 inline int InitRingWithBestFlags(unsigned depth, struct io_uring* r, unsigned extra_flags = 0) {
     const unsigned flag_attempts[] = {
         extra_flags | IORING_SETUP_CQSIZE | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG,
-        extra_flags | IORING_SETUP_CQSIZE | IORING_SETUP_COOP_TASKRUN,
+        extra_flags | IORING_SETUP_CQSIZE | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG,
         extra_flags | IORING_SETUP_CQSIZE,
     };
     for (unsigned flags : flag_attempts) {
@@ -163,7 +188,7 @@ inline int InitRingWithBestFlags(unsigned depth, struct io_uring* r, unsigned ex
 
 // Registers an explicit SQE and register-op whitelist on a ring initialized with IORING_SETUP_R_DISABLED,
 // then activates the ring via io_uring_enable_rings().
-inline int ApplyRingRestrictions(struct io_uring* r) {
+inline int ApplyRingRestrictions(struct io_uring* r, uint32_t* out_allowed_count) {
     static constexpr uint8_t MODERN_REGISTER_OPS[] = {
         IORING_REGISTER_ENABLE_RINGS,
         IORING_REGISTER_FILES,
@@ -186,13 +211,13 @@ inline int ApplyRingRestrictions(struct io_uring* r) {
         IORING_REGISTER_PROBE,
     };
 
-    auto try_register = [r](const uint8_t* reg_ops, size_t reg_count) -> int {
-        std::vector<struct io_uring_restriction> res(ALLOWED_URING_FS_OPCODES_COUNT + reg_count + 1);
+    auto try_register = [r](const uint8_t* sqe_ops, uint32_t sqe_count, const uint8_t* reg_ops, size_t reg_count) -> int {
+        std::vector<struct io_uring_restriction> res(sqe_count + reg_count + 1);
         std::memset(res.data(), 0, res.size() * sizeof(struct io_uring_restriction));
         size_t idx = 0;
-        for (uint32_t i = 0; i < ALLOWED_URING_FS_OPCODES_COUNT; ++i) {
+        for (uint32_t i = 0; i < sqe_count; ++i) {
             res[idx].opcode = IORING_RESTRICTION_SQE_OP;
-            res[idx].sqe_op = ALLOWED_URING_FS_OPCODES[i];
+            res[idx].sqe_op = sqe_ops[i];
             idx++;
         }
         for (size_t i = 0; i < reg_count; ++i) {
@@ -208,14 +233,75 @@ inline int ApplyRingRestrictions(struct io_uring* r) {
         return io_uring_register_restrictions(r, res.data(), static_cast<unsigned int>(res.size()));
     };
 
-    int ret = try_register(MODERN_REGISTER_OPS, sizeof(MODERN_REGISTER_OPS) / sizeof(MODERN_REGISTER_OPS[0]));
+    uint32_t registered_count = ALLOWED_URING_FS_OPCODES_COUNT;
+    int ret = try_register(
+        ALLOWED_URING_FS_OPCODES, ALLOWED_URING_FS_OPCODES_COUNT,
+        MODERN_REGISTER_OPS, sizeof(MODERN_REGISTER_OPS) / sizeof(MODERN_REGISTER_OPS[0])
+    );
     if (ret == -EINVAL) {
-        ret = try_register(CORE_REGISTER_OPS, sizeof(CORE_REGISTER_OPS) / sizeof(CORE_REGISTER_OPS[0]));
+        ret = try_register(
+            ALLOWED_URING_FS_OPCODES, ALLOWED_URING_FS_OPCODES_COUNT,
+            CORE_REGISTER_OPS, sizeof(CORE_REGISTER_OPS) / sizeof(CORE_REGISTER_OPS[0])
+        );
+    }
+    if (ret == -EINVAL) {
+        registered_count = ALLOWED_URING_FS_OPCODES_510_COUNT;
+        ret = try_register(
+            ALLOWED_URING_FS_OPCODES_510, ALLOWED_URING_FS_OPCODES_510_COUNT,
+            CORE_REGISTER_OPS, sizeof(CORE_REGISTER_OPS) / sizeof(CORE_REGISTER_OPS[0])
+        );
     }
     if (ret < 0) {
+        if (out_allowed_count) *out_allowed_count = 0;
         return ret;
     }
+    if (out_allowed_count) *out_allowed_count = registered_count;
     return io_uring_enable_rings(r);
+}
+
+// Probes once on a freshly initialized idle ring whether disallowed socket opcodes are blocked (-EACCES).
+inline void ProbeDisallowedOpcodeIdle(struct io_uring* r, bool* out_restricted, int* out_errno) {
+    if (!r) {
+        if (out_restricted) *out_restricted = false;
+        if (out_errno) *out_errno = -ENOSYS;
+        return;
+    }
+    static constexpr uint8_t PROBE_OP_SOCKET = 45;
+    struct io_uring_sqe* sqe = io_uring_get_sqe(r);
+    if (!sqe) {
+        if (out_restricted) *out_restricted = false;
+        if (out_errno) *out_errno = -EAGAIN;
+        return;
+    }
+    io_uring_prep_rw(PROBE_OP_SOCKET, sqe, AF_UNSPEC, nullptr, static_cast<unsigned>(0), static_cast<__u64>(SOCK_STREAM));
+    io_uring_sqe_set_data64(sqe, 0ULL);
+
+    int sub_ret;
+    do {
+        sub_ret = io_uring_submit_and_wait(r, 1);
+    } while (sub_ret == -EINTR);
+
+    if (sub_ret < 0) {
+        if (out_restricted) *out_restricted = false;
+        if (out_errno) *out_errno = sub_ret;
+        return;
+    }
+
+    int res = -EIO;
+    struct io_uring_cqe* cqe = nullptr;
+    int wait_ret;
+    do {
+        wait_ret = io_uring_wait_cqe(r, &cqe);
+    } while (wait_ret == -EINTR);
+
+    if (wait_ret == 0 && cqe != nullptr) {
+        res = cqe->res;
+        io_uring_cqe_seen(r, cqe);
+    } else if (wait_ret < 0) {
+        res = wait_ret;
+    }
+    if (out_restricted) *out_restricted = (res == -EACCES);
+    if (out_errno) *out_errno = res;
 }
 
 inline bool RingHasCqOverflow(const struct io_uring* r) {

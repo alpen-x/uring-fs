@@ -5,10 +5,10 @@
 
 static inline void CloseRequestDescriptor(IORequest* req) {
     if (req->direct_slot >= 0) {
-        EnqueueAsyncCloseDirect(req->direct_slot);
+        EnqueueAsyncCloseDirect(req->ctx, req->direct_slot);
         req->direct_slot = -1;
     } else if (req->fd >= 0) {
-        EnqueueAsyncClose(req->fd);
+        EnqueueAsyncClose(req->ctx, req->fd);
         req->fd = -1;
     }
 }
@@ -21,8 +21,8 @@ static inline void FailAndCloseCopy(
     req->saved_errno = err;
     req->failed_syscall = "copyfile";
     CloseCopyPipes(req);
-    EnqueueAsyncClose(req->fd);
-    EnqueueAsyncClose(req->dest_fd);
+    EnqueueAsyncClose(req->ctx, req->fd);
+    EnqueueAsyncClose(req->ctx, req->dest_fd);
     req->fd = -1;
     req->dest_fd = -1;
     finished_requests.push_back(req);
@@ -68,7 +68,7 @@ static inline void HandleUnlinkedOpen(
                 req->stage = STAGE_READ;
                 ScheduleStage(req);
             } else if (req->optimistic_read_size > 0) {
-                req->buffer = AcquireOptimisticBuffer(req->optimistic_read_size);
+                req->buffer = req->ctx->optimistic_pool.Acquire(req->optimistic_read_size, req->ctx->default_optimistic_read_size);
                 if (!req->buffer) {
                     req->saved_errno = ENOMEM;
                     req->failed_syscall = "read";
@@ -168,7 +168,7 @@ static inline void HandleUnlinkedStatx(
         if (res < 0) {
             req->saved_errno = -res;
             req->failed_syscall = "access";
-        } else if (!CheckAccessPermissions(req->stx, req->access_mode, ring_euid, ring_egid)) {
+        } else if (!CheckAccessPermissions(req->stx, req->access_mode, req->ctx->ring_euid, req->ctx->ring_egid)) {
             req->saved_errno = EACCES;
             req->failed_syscall = "access";
         }
@@ -265,7 +265,7 @@ static inline void HandleUnlinkedRead(
             CloseRequestDescriptor(req);
         }
         if (req->dest_fd >= 0) {
-            EnqueueAsyncClose(req->dest_fd);
+            EnqueueAsyncClose(req->ctx, req->dest_fd);
             req->dest_fd = -1;
         }
         finished_requests.push_back(req);
@@ -363,7 +363,7 @@ static inline void HandleStageOpenDirect(
     if (res < 0) {
         req->saved_errno = -res;
         req->failed_syscall = "open";
-        FreeDirectSlot(req->direct_slot);
+        req->ctx->direct_slots.Free(req->direct_slot);
         req->direct_slot = -1;
         finished_requests.push_back(req);
         return;
@@ -397,7 +397,7 @@ static inline void ScheduleCopyReadFallback(
 
 static inline void FinishCopyToClose(IORequest* req) {
     CloseCopyPipes(req);
-    EnqueueAsyncClose(req->fd);
+    EnqueueAsyncClose(req->ctx, req->fd);
     req->fd = req->dest_fd;
     req->dest_fd = -1;
     req->stage = STAGE_CLOSE;
@@ -418,7 +418,7 @@ static inline void HandleStageOpenDest(
     }
     req->dest_fd = res;
     if (req->size == 0) {
-        EnqueueAsyncClose(req->fd);
+        EnqueueAsyncClose(req->ctx, req->fd);
         req->fd = req->dest_fd;
         req->dest_fd = -1;
         req->stage = STAGE_CLOSE;
@@ -602,7 +602,7 @@ static inline void HandleStageClose(
         req->failed_syscall = "close";
     }
     if (req->stage == STAGE_CLOSE_DIRECT) {
-        FreeDirectSlot(req->direct_slot);
+        req->ctx->direct_slots.Free(req->direct_slot);
         req->direct_slot = -1;
     } else {
         req->fd = -1;

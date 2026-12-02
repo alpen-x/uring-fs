@@ -3482,4 +3482,171 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
       /npm publish --provenance --access public \|\| npm stage publish --provenance --access public/
     );
   });
+
+  test('33. v1.3.4 Security & Concurrency Hardening (worker_threads, directSlot ownership, fault-injection stripping, JS guards)', async () => {
+    const { Worker } = require('node:worker_threads');
+    const { getNative } = require('../lib/backend');
+    const { DedicatedWorkerPool } = require('../lib/worker_fallback');
+    const native = getNative();
+
+    // 33A: Concurrent worker_threads isolation with per-env RingContext
+    const wtDir = path.join(tmpDir, 'wt-isolation');
+    await uringFs.mkdir(wtDir, { recursive: true });
+    const workerCode = `
+      const { parentPort, workerData } = require('node:worker_threads');
+      const path = require('node:path');
+      const uringFs = require(path.join(workerData.rootDir, 'index.js'));
+      (async () => {
+        const file = path.join(workerData.wtDir, 'worker-' + workerData.id + '.txt');
+        const payload = 'hello-worker-' + workerData.id;
+        await uringFs.writeFile(file, payload);
+        const readBack = await uringFs.readFile(file, 'utf8');
+        if (readBack !== payload) throw new Error('Mismatch: ' + readBack);
+        const fh = await uringFs.open(file, 'r+');
+        try {
+          const st = await fh.stat();
+          if (st.size !== payload.length) throw new Error('Size mismatch: ' + st.size);
+          await fh.writeAt(Buffer.from('!'), payload.length);
+          const ch = await fh.readAt(payload.length, 1, 'utf8');
+          if (ch !== '!') throw new Error('ReadAt mismatch: ' + ch);
+        } finally {
+          await fh.close();
+        }
+        parentPort.postMessage({ ok: true, id: workerData.id });
+      })().catch((err) => {
+        parentPort.postMessage({ ok: false, error: err && err.stack ? err.stack : String(err) });
+      });
+    `;
+
+    const workerResults = await Promise.all(
+      [0, 1, 2, 3].map((id) => new Promise((resolve, reject) => {
+        const w = new Worker(workerCode, {
+          eval: true,
+          workerData: { id, rootDir: path.join(__dirname, '..'), wtDir }
+        });
+        w.once('message', (msg) => {
+          if (msg.ok) resolve(msg);
+          else reject(new Error(`Worker ${id} failed: ${msg.error}`));
+        });
+        w.once('error', reject);
+        w.once('exit', (code) => {
+          if (code !== 0) reject(new Error(`Worker ${id} exited with code ${code}`));
+        });
+      }))
+    );
+    assert.equal(workerResults.length, 4);
+    // Main thread ring must still work after worker_threads exit
+    const postWtFile = path.join(wtDir, 'main-after-wt.txt');
+    await uringFs.writeFile(postWtFile, 'main-ok');
+    assert.equal(await uringFs.readFile(postWtFile, 'utf8'), 'main-ok');
+
+    // 33B: Production fault-injection stripping
+    if (process.env.URING_FS_ENABLE_FAULT_INJECTION !== '1' && uringFs.isUringSupported() && native) {
+      assert.equal(native.setFaultInjection, undefined);
+    }
+
+    // 33C: directSlot ownership EBADF & ParseFhRwArgs TypeError
+    if (uringFs.isUringSupported() && native) {
+      const slotFile = path.join(wtDir, 'slot-check.txt');
+      await uringFs.writeFile(slotFile, 'abcd');
+      const fh = await uringFs.open(slotFile, 'r');
+      try {
+        await assert.rejects(
+          () => native.fhRead(fh.fd, 999, Buffer.alloc(4), 0, 4),
+          (err) => err.code === 'EBADF'
+        );
+        await assert.rejects(
+          () => native.fhClose(-1, 999),
+          (err) => err.code === 'EBADF'
+        );
+        assert.throws(
+          () => native.fhRead(fh.fd, fh.directSlot, Buffer.alloc(4), 'bad', 4),
+          (err) => err instanceof TypeError && !/detached ArrayBufferView/i.test(err.message)
+        );
+      } finally {
+        await fh.close();
+      }
+    }
+
+    // 33D: JS Security & Correctness
+    const jsFile = path.join(wtDir, 'js-guards.txt');
+    await uringFs.writeFile(jsFile, 'guards');
+
+    // FileHandle.writeAt non-string/non-buffer validation & relative path stat after chdir
+    const origCwd = process.cwd();
+    const relPath = path.relative(origCwd, jsFile);
+    const fh = await uringFs.open(relPath, 'r+');
+    try {
+      await assert.rejects(
+        () => fh.writeAt(null, 0),
+        (err) => err instanceof TypeError && err.code === 'ERR_INVALID_ARG_TYPE'
+      );
+      process.chdir(os.tmpdir());
+      const st = await fh.stat();
+      assert.equal(st.size, 6);
+    } finally {
+      process.chdir(origCwd);
+      await fh.close();
+    }
+
+    // readv / writev empty buffers with aborted signal
+    await assert.rejects(
+      () => uringFs.readv(jsFile, [], { signal: AbortSignal.abort() }),
+      (err) => err.name === 'AbortError' || err.code === 'ABORT_ERR'
+    );
+    await assert.rejects(
+      () => uringFs.writev(jsFile, [], { signal: AbortSignal.abort() }),
+      (err) => err.name === 'AbortError' || err.code === 'ABORT_ERR'
+    );
+
+    // writeFile empty string encoding rejection
+    await assert.rejects(
+      () => uringFs.writeFile(jsFile, 'x', { encoding: '' }),
+      (err) => err.code === 'ERR_INVALID_ARG_VALUE'
+    );
+
+    // fadvise omitted / undefined advice defaults to POSIX_FADV_NORMAL
+    await uringFs.fadvise(jsFile, 0, 4);
+    await uringFs.fadvise(jsFile, 0, 4, undefined);
+
+    // exists fast-path & general path
+    assert.equal(await uringFs.exists(jsFile), true);
+    assert.equal(await uringFs.exists(path.join(wtDir, 'does-not-exist.txt')), false);
+    assert.equal(await uringFs.exists(path.join(wtDir, 'does-not-exist.txt'), {}), false);
+
+    // Draining worker isolation in DedicatedWorkerPool
+    const pool = new DedicatedWorkerPool(2);
+    try {
+      assert.equal(await pool.exec('readFile', [jsFile, 'utf8'], 'utf8'), 'guards');
+      assert.equal(await pool.exec('readFile', [jsFile, 'utf8'], 'utf8'), 'guards');
+
+      // Case 1: Draining worker emits 'error' -> only its pending op rejects, active worker stays healthy
+      const p0 = pool.exec('readFile', [jsFile, 'utf8'], 'utf8');
+      const p1 = pool.exec('readFile', [jsFile, 'utf8'], 'utf8');
+      const r1 = pool.resize(1);
+      const drainingSlot1 = [...pool.drainingWorkers][0];
+      assert.ok(drainingSlot1, 'Expected a draining worker slot after resize(1)');
+      drainingSlot1.worker.emit('error', new Error('simulated draining worker error'));
+      await assert.rejects(() => p1, { message: 'simulated draining worker error' });
+      assert.equal(await p0, 'guards');
+      await r1;
+      assert.equal(await pool.exec('readFile', [jsFile, 'utf8'], 'utf8'), 'guards');
+
+      // Case 2: Draining worker emits 'exit' -> only its pending op rejects with ERR_WORKER_EXITED
+      await pool.resize(2);
+      const p2 = pool.exec('readFile', [jsFile, 'utf8'], 'utf8');
+      const p3 = pool.exec('readFile', [jsFile, 'utf8'], 'utf8');
+      const r2 = pool.resize(1);
+      const drainingSlot2 = [...pool.drainingWorkers][0];
+      assert.ok(drainingSlot2, 'Expected a draining worker slot after second resize(1)');
+      drainingSlot2.worker.emit('exit', 1);
+      drainingSlot2.worker.terminate().catch(() => {});
+      await assert.rejects(() => p3, { code: 'ERR_WORKER_EXITED' });
+      assert.equal(await p2, 'guards');
+      await r2;
+      assert.equal(await pool.exec('readFile', [jsFile, 'utf8'], 'utf8'), 'guards');
+    } finally {
+      await pool.terminate();
+    }
+  });
 });

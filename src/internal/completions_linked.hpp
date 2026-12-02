@@ -4,7 +4,7 @@
 #include "scheduler.hpp"
 
 static inline void FinishLinkedWithSlot(IORequest* req, std::vector<IORequest*>& finished_requests) {
-    FreeDirectSlot(req->direct_slot);
+    req->ctx->direct_slots.Free(req->direct_slot);
     req->direct_slot = -1;
     finished_requests.push_back(req);
 }
@@ -12,9 +12,9 @@ static inline void FinishLinkedWithSlot(IORequest* req, std::vector<IORequest*>&
 static inline void RetryLinkedViaUnlinkedOpen(IORequest* req) {
     if (req->direct_slot >= 0) {
         if (req->close_canceled) {
-            EnqueueAsyncCloseDirect(req->direct_slot);
+            EnqueueAsyncCloseDirect(req->ctx, req->direct_slot);
         } else {
-            FreeDirectSlot(req->direct_slot);
+            req->ctx->direct_slots.Free(req->direct_slot);
         }
         req->direct_slot = -1;
     }
@@ -109,9 +109,9 @@ static inline void HandleLinkedWriteFile(
             ScheduleStage(req);
         } else {
             req->open_flags = O_WRONLY | (req->open_flags & (O_APPEND | O_SYNC | O_DSYNC));
-            int next_slot = direct_slots.supported ? AllocateDirectSlot() : -1;
+            int next_slot = req->ctx->direct_slots.supported ? req->ctx->direct_slots.Allocate(false) : -1;
             if (next_slot >= 0) {
-                FreeDirectSlot(req->direct_slot);
+                req->ctx->direct_slots.Free(req->direct_slot);
                 req->direct_slot = next_slot;
                 req->skip_linked = true;
                 req->stage = STAGE_OPEN_DIRECT;
@@ -190,14 +190,14 @@ static inline void HandleLinkedReadFile(
         if (!req->open_succeeded) {
             FinishLinkedWithSlot(req, finished_requests);
         } else if (req->saved_errno != 0) {
-            EnqueueAsyncCloseDirect(req->direct_slot);
+            EnqueueAsyncCloseDirect(req->ctx, req->direct_slot);
             req->direct_slot = -1;
             finished_requests.push_back(req);
         } else if (req->needs_retry) {
             req->needs_retry = false;
             req->close_canceled = true; // No CLOSE_DIRECT SQE in optimistic Pair 1; async-close the open slot
             if (req->buffer) {
-                ReleaseOptimisticBuffer(req->buffer, req->buffer_capacity);
+                req->ctx->optimistic_pool.Release(req->buffer, req->buffer_capacity, req->ctx->default_optimistic_read_size);
                 req->buffer = nullptr;
                 req->buffer_capacity = 0;
             }
@@ -206,7 +206,7 @@ static inline void HandleLinkedReadFile(
             RetryLinkedViaUnlinkedOpen(req);
         } else if (req->offset < req->optimistic_read_size) {
             req->size = req->offset;
-            EnqueueAsyncCloseDirect(req->direct_slot);
+            EnqueueAsyncCloseDirect(req->ctx, req->direct_slot);
             req->direct_slot = -1;
             finished_requests.push_back(req);
         } else {
@@ -231,22 +231,22 @@ static inline void HandleLinkedReadFile(
         req->is_linked_chain = false;
         if (!req->open_succeeded || req->saved_errno != 0) {
             if (req->open_succeeded) {
-                EnqueueAsyncCloseDirect(req->direct_slot);
+                EnqueueAsyncCloseDirect(req->ctx, req->direct_slot);
                 req->direct_slot = -1;
             } else {
-                FreeDirectSlot(req->direct_slot);
+                req->ctx->direct_slots.Free(req->direct_slot);
                 req->direct_slot = -1;
             }
             finished_requests.push_back(req);
         } else if (S_ISDIR(req->stx.stx_mode)) {
             req->saved_errno = EISDIR;
             req->failed_syscall = "read";
-            EnqueueAsyncCloseDirect(req->direct_slot);
+            EnqueueAsyncCloseDirect(req->ctx, req->direct_slot);
             req->direct_slot = -1;
             finished_requests.push_back(req);
         } else if (req->stx.stx_size == 0) {
             req->size = 0;
-            EnqueueAsyncCloseDirect(req->direct_slot);
+            EnqueueAsyncCloseDirect(req->ctx, req->direct_slot);
             req->direct_slot = -1;
             finished_requests.push_back(req);
         } else {
@@ -255,7 +255,7 @@ static inline void HandleLinkedReadFile(
             if (!req->buffer) {
                 req->saved_errno = ENOMEM;
                 req->failed_syscall = "read";
-                EnqueueAsyncCloseDirect(req->direct_slot);
+                EnqueueAsyncCloseDirect(req->ctx, req->direct_slot);
                 req->direct_slot = -1;
                 finished_requests.push_back(req);
             } else {
@@ -313,7 +313,11 @@ static inline void HandleLinkedBatchAt(
         if (res < 0) {
             ClassifyLinkedMiddleError(req, res, "read");
         } else {
-            req->batch_slices[slice_idx].bytes_read = (req->batch_slices[slice_idx].size == 0) ? 0 : static_cast<size_t>(res);
+            auto& s = req->batch_slices[slice_idx];
+            s.bytes_read = (s.size == 0) ? 0 : static_cast<size_t>(res);
+            if (s.size > 0 && s.bytes_read == MAX_IO_CHUNK && s.bytes_read < s.size) {
+                req->needs_retry = true;
+            }
         }
     } else {
         RecordLinkedCloseResult(req, res);

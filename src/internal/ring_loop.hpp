@@ -14,12 +14,12 @@ static inline void RejectWithPendingExceptionOrErrno(IORequest* req, const char*
     req->deferred.Reject(CreateErrnoError(req->env, ENOMEM, syscall, req->path, req->dest_path));
 }
 
-static inline void ResolveFinishedRequests(std::vector<IORequest*>& finished_requests) {
+static inline void ResolveFinishedRequests(RingContext* ctx, std::vector<IORequest*>& finished_requests) {
     if (finished_requests.empty()) return;
 
-    Napi::Env cb_env = finished_requests[0]->env;
+    Napi::Env cb_env(ctx->napi_env_raw);
     Napi::HandleScope handle_scope(cb_env);
-    Napi::CallbackScope callback_scope(cb_env, async_context);
+    Napi::CallbackScope callback_scope(cb_env, ctx->async_context);
 
     for (IORequest* req : finished_requests) {
         if (req->saved_errno != 0) {
@@ -39,8 +39,8 @@ static inline void ResolveFinishedRequests(std::vector<IORequest*>& finished_req
                             req->deferred.Resolve(out);
                         }
                     } else if (req->buffer_capacity > 0 &&
-                               req->buffer_capacity == default_optimistic_read_size &&
-                               req->size <= default_optimistic_read_size &&
+                               req->buffer_capacity == ctx->default_optimistic_read_size &&
+                               req->size <= ctx->default_optimistic_read_size &&
                                req->size <= OPTIMISTIC_COPY_THRESHOLD) {
                         Napi::Buffer<char> out = Napi::Buffer<char>::Copy(req->env, req->buffer, req->size);
                         if (req->env.IsExceptionPending()) {
@@ -119,139 +119,141 @@ static inline void ResolveFinishedRequests(std::vector<IORequest*>& finished_req
         }
 
         delete req;
-        if (active_requests > 0) {
-            active_requests--;
+        if (ctx->active_requests > 0) {
+            ctx->active_requests--;
         }
     }
 }
 
-static void ProcessCompletions() {
-    if (in_poll_callback || !ring_supported) {
+static void ProcessCompletions(RingContext* ctx) {
+    if (!ctx || ctx->in_poll_callback || !ctx->ring_supported || ctx->shutting_down) {
         return;
     }
-    in_poll_callback = true;
-    creds_checked_this_tick = false;
+    ctx->in_poll_callback = true;
+    ctx->creds_checked_this_tick = false;
 
     std::vector<IORequest*> finished_requests;
     finished_requests.reserve(128);
+    std::vector<ReapedCqe> reaped;
+    reaped.reserve(128);
     int passes = 0;
 
-    if (RingHasCqOverflow(&ring)) {
-        stats.cq_overflows++;
-        (void)io_uring_get_events(&ring);
+    if (RingHasCqOverflow(&ctx->ring)) {
+        ctx->stats.cq_overflows++;
+        (void)io_uring_get_events(&ctx->ring);
     }
-    if (RingNeedsTaskRun(&ring)) {
-        (void)io_uring_get_events(&ring);
+    if (RingNeedsTaskRun(&ctx->ring)) {
+        (void)io_uring_get_events(&ctx->ring);
     }
 
-    while (io_uring_cq_ready(&ring) > 0 && passes < 64) {
+    while (io_uring_cq_ready(&ctx->ring) > 0 && passes < 64) {
         passes++;
+        reaped.clear();
         struct io_uring_cqe* cqe;
         unsigned head;
-        unadvanced_cqes = 0;
 
-        io_uring_for_each_cqe(&ring, head, cqe) {
-            unadvanced_cqes++;
-            if (in_flight_sqes > 0) in_flight_sqes--;
-            stats.total_cqes_reaped++;
+        io_uring_for_each_cqe(&ctx->ring, head, cqe) {
+            reaped.push_back({ io_uring_cqe_get_data64(cqe), cqe->res });
+        }
 
-            uint64_t raw_data = io_uring_cqe_get_data64(cqe);
-            if (raw_data == 0) continue;
-            if (raw_data == PROBE_SENTINEL_DATA) {
-                probe_last_res = cqe->res;
-                probe_pending = false;
-                continue;
-            }
-            if (raw_data & 1ULL) {
-                FreeDirectSlot(static_cast<int>(raw_data >> 1));
-                continue;
-            }
+        if (!reaped.empty()) {
+            unsigned reaped_count = static_cast<unsigned>(reaped.size());
+            io_uring_cq_advance(&ctx->ring, reaped_count);
+            ctx->stats.total_cqes_reaped += reaped_count;
+            ctx->in_flight_sqes = (ctx->in_flight_sqes >= reaped_count) ? (ctx->in_flight_sqes - reaped_count) : 0;
 
-            IORequest* req = reinterpret_cast<IORequest*>(static_cast<uintptr_t>(raw_data));
-            int res = cqe->res;
-            if (__builtin_expect(fault_injection.active, 0)) {
-                if (fault_injection.next_cqe1_errno != 0 &&
-                    req->is_linked_chain &&
-                    req->linked_stage_index == 1) {
-                    res = -fault_injection.next_cqe1_errno;
-                    fault_injection.next_cqe1_errno = 0;
-                    fault_injection.UpdateActive();
-                } else if (fault_injection.next_write_zero &&
-                           ((req->is_linked_chain && req->linked_stage_index == 1 &&
-                             ((req->op == OP_WRITE_FILE && req->size > 0) || req->op == OP_WRITEV)) ||
-                            (!req->is_linked_chain && (req->stage == STAGE_WRITE || req->stage == STAGE_WRITEV)))) {
-                    res = 0;
-                    fault_injection.next_write_zero = false;
-                    fault_injection.UpdateActive();
-                } else if (fault_injection.next_write_short_bytes > 0 &&
-                           ((req->is_linked_chain && req->op == OP_WRITE_FILE && req->size > 0 && req->linked_stage_index == 1) ||
-                            (!req->is_linked_chain && req->op == OP_WRITE_FILE && req->stage == STAGE_WRITE)) &&
-                           res > fault_injection.next_write_short_bytes) {
-                    res = fault_injection.next_write_short_bytes;
-                    fault_injection.next_write_short_bytes = 0;
-                    fault_injection.UpdateActive();
-                } else if (fault_injection.next_pair2_short_bytes > 0 &&
-                           req->is_linked_chain &&
-                           req->op == OP_READ_FILE &&
-                           req->stage == STAGE_READ_DIRECT_PAIR2 &&
-                           req->linked_stage_index == 0 &&
-                           res > fault_injection.next_pair2_short_bytes) {
-                    res = fault_injection.next_pair2_short_bytes;
-                    fault_injection.next_pair2_short_bytes = 0;
-                    fault_injection.UpdateActive();
-                } else if (fault_injection.next_read_at_short_bytes > 0 &&
-                           ((req->is_linked_chain && req->op == OP_READ_AT && req->linked_stage_index == 1) ||
-                            (!req->is_linked_chain && (req->op == OP_READ_AT || req->op == OP_FH_READ_AT) && req->stage == STAGE_READ)) &&
-                           res > fault_injection.next_read_at_short_bytes) {
-                    res = fault_injection.next_read_at_short_bytes;
-                    req->continue_short_read = true;
-                    fault_injection.next_read_at_short_bytes = 0;
-                    fault_injection.UpdateActive();
+            for (const ReapedCqe& item : reaped) {
+                uint64_t raw_data = item.data;
+                if (raw_data == 0) continue;
+                if (raw_data & 1ULL) {
+                    ctx->direct_slots.Free(static_cast<int>(raw_data >> 1));
+                    continue;
+                }
+
+                IORequest* req = reinterpret_cast<IORequest*>(static_cast<uintptr_t>(raw_data));
+                int res = item.res;
+#ifdef URING_FS_ENABLE_FAULT_INJECTION
+                if (__builtin_expect(ctx->fault_injection.active, 0)) {
+                    if (ctx->fault_injection.next_cqe1_errno != 0 &&
+                        req->is_linked_chain &&
+                        req->linked_stage_index == 1) {
+                        res = -ctx->fault_injection.next_cqe1_errno;
+                        ctx->fault_injection.next_cqe1_errno = 0;
+                        ctx->fault_injection.UpdateActive();
+                    } else if (ctx->fault_injection.next_write_zero &&
+                               ((req->is_linked_chain && req->linked_stage_index == 1 &&
+                                 ((req->op == OP_WRITE_FILE && req->size > 0) || req->op == OP_WRITEV)) ||
+                                (!req->is_linked_chain && (req->stage == STAGE_WRITE || req->stage == STAGE_WRITEV)))) {
+                        res = 0;
+                        ctx->fault_injection.next_write_zero = false;
+                        ctx->fault_injection.UpdateActive();
+                    } else if (ctx->fault_injection.next_write_short_bytes > 0 &&
+                               ((req->is_linked_chain && req->op == OP_WRITE_FILE && req->size > 0 && req->linked_stage_index == 1) ||
+                                (!req->is_linked_chain && req->op == OP_WRITE_FILE && req->stage == STAGE_WRITE)) &&
+                               res > ctx->fault_injection.next_write_short_bytes) {
+                        res = ctx->fault_injection.next_write_short_bytes;
+                        ctx->fault_injection.next_write_short_bytes = 0;
+                        ctx->fault_injection.UpdateActive();
+                    } else if (ctx->fault_injection.next_pair2_short_bytes > 0 &&
+                               req->is_linked_chain &&
+                               req->op == OP_READ_FILE &&
+                               req->stage == STAGE_READ_DIRECT_PAIR2 &&
+                               req->linked_stage_index == 0 &&
+                               res > ctx->fault_injection.next_pair2_short_bytes) {
+                        res = ctx->fault_injection.next_pair2_short_bytes;
+                        ctx->fault_injection.next_pair2_short_bytes = 0;
+                        ctx->fault_injection.UpdateActive();
+                    } else if (ctx->fault_injection.next_read_at_short_bytes > 0 &&
+                               ((req->is_linked_chain && req->op == OP_READ_AT && req->linked_stage_index == 1) ||
+                                (!req->is_linked_chain && (req->op == OP_READ_AT || req->op == OP_FH_READ_AT) && req->stage == STAGE_READ)) &&
+                               res > ctx->fault_injection.next_read_at_short_bytes) {
+                        res = ctx->fault_injection.next_read_at_short_bytes;
+                        req->continue_short_read = true;
+                        ctx->fault_injection.next_read_at_short_bytes = 0;
+                        ctx->fault_injection.UpdateActive();
+                    }
+                }
+#endif
+                if (req->is_linked_chain) {
+                    HandleLinkedCqe(req, res, finished_requests);
+                } else {
+                    HandleUnlinkedStage(req, res, finished_requests);
                 }
             }
-            if (req->is_linked_chain) {
-                HandleLinkedCqe(req, res, finished_requests);
-            } else {
-                HandleUnlinkedStage(req, res, finished_requests);
-            }
         }
 
-        if (unadvanced_cqes > 0) {
-            io_uring_cq_advance(&ring, unadvanced_cqes);
-            unadvanced_cqes = 0;
+        if (RingHasCqOverflow(&ctx->ring)) {
+            ctx->stats.cq_overflows++;
+            (void)io_uring_get_events(&ctx->ring);
         }
-        if (RingHasCqOverflow(&ring)) {
-            stats.cq_overflows++;
-            (void)io_uring_get_events(&ring);
-        }
-        DrainPendingQueue();
-        FlushSubmissions();
-        if (io_uring_cq_ready(&ring) == 0 && RingNeedsTaskRun(&ring)) {
-            (void)io_uring_get_events(&ring);
+        DrainPendingQueue(ctx);
+        FlushSubmissions(ctx);
+        if (io_uring_cq_ready(&ctx->ring) == 0 && RingNeedsTaskRun(&ctx->ring)) {
+            (void)io_uring_get_events(&ctx->ring);
         }
     }
 
-    ResolveFinishedRequests(finished_requests);
+    ResolveFinishedRequests(ctx, finished_requests);
 
-    DrainPendingQueue();
-    FlushSubmissions();
+    DrainPendingQueue(ctx);
+    FlushSubmissions(ctx);
 
-    if (pending_queue.empty() && pending_pair2_queue.empty() && unsubmitted_sqes == 0) {
-        DisarmPrepareHookIfNeeded();
+    if (ctx->pending_queue.empty() && ctx->pending_pair2_queue.empty() && ctx->unsubmitted_sqes == 0) {
+        DisarmPrepareHookIfNeeded(ctx);
     } else {
-        ArmPrepareHookIfNeeded();
+        ArmPrepareHookIfNeeded(ctx);
     }
 
-    UnrefEventLoopIfIdle();
-    creds_checked_this_tick = false;
-    in_poll_callback = false;
+    UnrefEventLoopIfIdle(ctx);
+    ctx->creds_checked_this_tick = false;
+    ctx->in_poll_callback = false;
 }
 
 static void OnPollReadable(uv_poll_t* handle, int status, int events) {
-    (void)handle;
     (void)events;
-    if (status < 0) return;
-    ProcessCompletions();
+    RingContext* ctx = static_cast<RingContext*>(handle->data);
+    if (!ctx || ctx->shutting_down || status < 0) return;
+    ProcessCompletions(ctx);
 }
 
 #endif // URING_FS_INTERNAL_RING_LOOP_HPP
