@@ -22,7 +22,7 @@ async function main() {
     path.join(rootDir, 'index.mjs'),
   ];
 
-  for (const subDir of ['lib', 'scripts', 'test']) {
+  for (const subDir of ['lib', 'scripts', 'test', 'bench']) {
     const fullDir = path.join(rootDir, subDir);
     if (await uringFs.exists(fullDir)) {
       for (const entry of fs.readdirSync(fullDir)) {
