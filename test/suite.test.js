@@ -2046,10 +2046,10 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
           // Verify loading solely from prebuilds when URING_FS_PREBUILD_ONLY=1
           const prebuildOnlyRes = spawnSync(
             process.execPath,
-            ['-e', 'const u = require("./index.js"); console.log("SUPPORTED:", u.isUringSupported());'],
+            ['-e', 'const u = require("./index.js"); console.log("SUPPORTED: " + u.isUringSupported());'],
             {
               cwd: path.join(__dirname, '..'),
-              env: { ...cleanEnv, URING_FS_PREBUILD_ONLY: '1' },
+              env: { ...cleanEnv, URING_FS_PREBUILD_ONLY: '1', FORCE_COLOR: '0' },
               encoding: 'utf8',
             }
           );
