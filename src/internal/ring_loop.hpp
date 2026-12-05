@@ -131,7 +131,6 @@ static void ProcessCompletions(RingContext* ctx) {
         return;
     }
     ctx->in_poll_callback = true;
-    ctx->creds_checked_this_tick = false;
 
     std::vector<IORequest*> finished_requests;
     finished_requests.reserve(128);
@@ -246,7 +245,6 @@ static void ProcessCompletions(RingContext* ctx) {
     }
 
     UnrefEventLoopIfIdle(ctx);
-    ctx->creds_checked_this_tick = false;
     ctx->in_poll_callback = false;
 }
 
