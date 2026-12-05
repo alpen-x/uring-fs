@@ -70,9 +70,6 @@ Napi::Value OpenHandleUring(const Napi::CallbackInfo& info) {
     mode_t mode = (info.Length() >= 3 && info[2].IsNumber()) ? static_cast<mode_t>(info[2].As<Napi::Number>().Uint32Value()) : 0666;
 
     RingContext* ctx = GetContext(env);
-    if (ctx) {
-        ctx->creds_checked_this_tick = false;
-    }
     if (!EnsureCredentialsSafe(ctx)) {
         Napi::Promise::Deferred deferred = Napi::Promise::Deferred::New(env);
         deferred.Reject(CreateErrnoError(env, EPERM, "io_uring", filePath));

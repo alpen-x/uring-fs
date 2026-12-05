@@ -5,7 +5,7 @@ All notable changes to `uring-fs` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.3.4] - 2026-11-23
+## [1.3.4] - 2026-12-05
 
 ### Added
 - **Kernel Opcode Restrictions (`IORING_REGISTER_RESTRICTIONS`):**
@@ -16,8 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Updated `InitRingWithBestFlags()` to request `IORING_SETUP_CQSIZE` with `4 * depth` CQ entries alongside `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG` with progressive fallbacks.
   - Added `RingHasCqOverflow(&ring)` detection and `io_uring_get_events(&ring)` flushing in `ProcessCompletions()`, tracking `stats.cq_overflows`.
   - Added `getRingStatus()` export and `restrictionsSupported`, `allowedOpcodesCount`, `cqSize`, and `cqOverflows` fields to `getRingStats()`.
+- **True POSIX `fh.stat()` (`AT_EMPTY_PATH`):**
+  - Implemented fd-based `fhStat` via `IORING_OP_STATX` with `AT_EMPTY_PATH`, returning accurate metadata even after a file is unlinked while open.
 
-### Changed & Optimized
+### Security & Isolation
+- **Per-Environment `worker_threads` Isolation:** Migrated `RingContext` to `env.SetInstanceData` with leak-free `napi_add_async_cleanup_hook` teardown, enabling safe concurrent use across `worker_threads`.
+- **Same-Tick CVE-2024-22017 Hardening:** Removed the per-tick `creds_checked_this_tick` cache in `EnsureCredentialsSafe()` so `geteuid()`/`getegid()` are verified on every native dispatch (closing same-tick/microtask `setuid`/`setgid` bypasses).
+- **Direct-Slot Ownership & Production Fault-Injection Stripping:** Enforced strict `directSlot` ownership checks, guarded `IORequest` null-context handling, stripped `setFaultInjection` from production builds unless `URING_FS_ENABLE_FAULT_INJECTION=1` is explicitly defined at compile time, and removed global `mallopt()` mutation.
+
+### Changed, Fixed & Optimized
+- **Queue & Worker Pool Stability:** Fixed `pending_queue` / `pending_pair2_queue` deadlock and CQ advance ordering, isolated draining worker errors/exits in `DedicatedWorkerPool`, and added single-capture async caller stack traces (`err.stack`) on native rejections.
+- **Kernel & Hot-Path Performance:** Added `IORING_SQ_TASKRUN` reaping via `io_uring_get_events`, tuned `DEFAULT_QUEUE_DEPTH` to `1024` (eliminating L3/pool thrashing), zero-copy optimistic reads `> 64 KB`, and zero-alloc JS `readFile`/`writeFile` fast paths.
 - **O(1) Zero-Allocation Intrusive `live_requests_head` List:**
   - Replaced `std::unordered_set<IORequest*> live_requests` with an intrusive doubly-linked list (`prev_live` / `next_live` on non-copyable/non-movable `IORequest`), eliminating per-request heap allocations and simplifying `CleanupModule` teardown.
 - **RAII `DirectSlotTable` & `OptimisticBufferPool` (`src/internal/ring_state.hpp`):**
