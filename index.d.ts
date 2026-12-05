@@ -352,14 +352,32 @@ export function readFile(
   options?: BufferEncoding | UringReadOptions | null
 ): Promise<Buffer | string>;
 
+/**
+ * Batch-reads multiple files using the 4-shard C++ `io_uring` pool (with contiguous shard partitioning).
+ * By default, each returned `Buffer` is isolated (`sharedSlab: false`). Passing `{ sharedSlab: true }`
+ * returns zero-copy `Buffer` views over a shared slab `ArrayBuffer` — do not transfer them via
+ * `structuredClone`/`postMessage` or mutate shared backing memory.
+ */
 export function readFiles(
   paths: PathLike[],
   options?: { encoding?: null; signal?: AbortSignal; strict?: boolean; fallback?: FallbackStrategy; optimisticReadSize?: number; sharedSlab?: boolean } | null
 ): Promise<Buffer[]>;
+/**
+ * Batch-reads multiple files using the 4-shard C++ `io_uring` pool (with contiguous shard partitioning).
+ * By default, each returned `Buffer` is isolated (`sharedSlab: false`). Passing `{ sharedSlab: true }`
+ * returns zero-copy `Buffer` views over a shared slab `ArrayBuffer` — do not transfer them via
+ * `structuredClone`/`postMessage` or mutate shared backing memory.
+ */
 export function readFiles(
   paths: PathLike[],
   options: BufferEncoding | { encoding: BufferEncoding; signal?: AbortSignal; strict?: boolean; fallback?: FallbackStrategy; optimisticReadSize?: number; sharedSlab?: boolean }
 ): Promise<string[]>;
+/**
+ * Batch-reads multiple files using the 4-shard C++ `io_uring` pool (with contiguous shard partitioning).
+ * By default, each returned `Buffer` is isolated (`sharedSlab: false`). Passing `{ sharedSlab: true }`
+ * returns zero-copy `Buffer` views over a shared slab `ArrayBuffer` — do not transfer them via
+ * `structuredClone`/`postMessage` or mutate shared backing memory.
+ */
 export function readFiles(
   paths: PathLike[],
   options?: BufferEncoding | (UringReadOptions & { sharedSlab?: boolean }) | null

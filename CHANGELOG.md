@@ -5,6 +5,19 @@ All notable changes to `uring-fs` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-05
+
+### Added
+- **4-Shard C++ `io_uring` Pool & Explicit Batch APIs (`readFiles` / `writeFiles`):**
+  - Added `ShardedRingPool` (`src/internal/sharded_ring_pool.hpp`) with 4 cache-line-aligned (`alignas(64)`) worker shards, `IOSQE_IO_HARDLINK` direct-FD chains, contiguous read partitioning, tail `wait_nr` coalescing, and deferred fallbacks.
+  - Added `readFiles(paths, options?)` (supporting `optimisticReadSize` and opt-in `sharedSlab?: boolean`) and `writeFiles(entries, options?)` (supporting `flag`, `mode`, `flush`, duplicate-path serialization, and automatic chunking for `> 65536` items / `> 128 MiB`).
+  - Added transparent microtask auto-batching for concurrent `readFile()` / `writeFile()` calls with isolated per-file `Buffer`s (`Buffer.allocUnsafeSlow`) and upfront detached-view (`EINVAL`) protection.
+- **Multi-Layer Performance Lab:** Added `bench/lab.js` and `bench/native_lab.c` decomposing Kernel, V8 boundary, warm/cold NVMe, and thread-pool starvation latencies.
+
+### Fixed & Hardened
+- **Security & Memory Safety:** Enforced `ShardSlab` overflow checks + 256 MiB cap, `OnShardPoolComplete` N-API OOM exception handling + `realloc` shrink-to-fit, staging copy in `WriteFilesBatchUring` (eliminating `ArrayBuffer.prototype.transfer()` UAF), `live_jobs_` leak-free teardown in `StopThreads()`, fail-closed `require_restrictions` on shard rings, and C++ NUL-byte / batch-cap checks.
+- **Fallback & Parity:** Added EOF streaming for 0-size virtual `/proc/*` files in `FinishReadFallback`, preserved `O_EXCL`/`O_APPEND` and `EINTR` retries in `FinishWriteFallback`, added `POSIX_ERRNO_MESSAGES` fallback for Node 18/20 error messages, and guarded Test 23 against `FORCE_COLOR` ANSI output.
+
 ## [1.3.4] - 2026-12-05
 
 ### Added
