@@ -203,7 +203,21 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
             ctx->handles_initialized = true;
             if (uv_loop == uv_default_loop()) {
                 ctx->shard_pool = std::make_unique<ShardedRingPool>();
-                ctx->shard_pool->Init(uv_loop, ctx, OnShardPoolComplete, ctx->restrictions_enabled_config);
+                if (!ctx->shard_pool->Init(
+                    uv_loop,
+                    ctx,
+                    OnShardPoolComplete,
+                    ctx->restrictions_enabled_config,
+                    ctx->ring_restrictions_supported
+                )) {
+                    uv_async_t* ah = ctx->shard_pool->TakeAsyncHandle();
+                    if (ah != nullptr) {
+                        ah->data = ctx;
+                        ctx->pending_uv_closes++;
+                        uv_close(reinterpret_cast<uv_handle_t*>(ah), RingContext::OnUvHandleClosed);
+                    }
+                    ctx->shard_pool.reset();
+                }
             }
             napi_add_async_cleanup_hook(env, AsyncCleanupModule, ctx, nullptr);
         }

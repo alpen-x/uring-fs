@@ -3833,4 +3833,209 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
       }
     }
   });
+
+  test('35. v1.4.0 Sharded Ring Pool Hardening (HARDLINK, Slab Isolation, Overflow/UAF, Dup-Path, Stress & Teardown)', async () => {
+    const hardenDir = path.join(tmpDir, 'v140_hardening');
+    await uringFs.mkdir(hardenDir, { recursive: true });
+    const { spawnSync } = require('node:child_process');
+    const { pathToFileURL } = require('node:url');
+    const { Worker } = require('node:worker_threads');
+
+    // 1. Direct FD leak / IOSQE_IO_HARDLINK: >64 EISDIR reads + failing writeFiles, then >64 valid reads
+    const eisdirList = Array.from({ length: 80 }, () => hardenDir);
+    await assert.rejects(() => uringFs.readFiles(eisdirList), { code: 'EISDIR' });
+    await assert.rejects(() => uringFs.writeFiles(eisdirList.map((d) => [d, 'x']), { flush: true }), { code: 'EISDIR' });
+
+    const validPaths = Array.from({ length: 80 }, (_, i) => path.join(hardenDir, `hl_${i}.txt`));
+    await uringFs.writeFiles(validPaths.map((p, i) => [p, `hl-${i}`]));
+    const hlRes = await uringFs.readFiles(validPaths, 'utf8');
+    assert.equal(hlRes.length, 80);
+    assert.equal(hlRes[79], 'hl-79');
+
+    // 2. Detached Buffer & Uint8Array in auto-batched writeFile() and writeFiles()
+    if (typeof ArrayBuffer.prototype.transfer === 'function') {
+      const detBuf = Buffer.allocUnsafeSlow(16);
+      detBuf.write('detached-payload');
+      detBuf.buffer.transfer();
+      const goodA = path.join(hardenDir, 'det_good_a.txt');
+      const goodB = path.join(hardenDir, 'det_good_b.txt');
+      const goodC = path.join(hardenDir, 'det_good_c.txt');
+      const detTarget = path.join(hardenDir, 'det_bad.txt');
+      const detTarget2 = path.join(hardenDir, 'det_bad2.txt');
+
+      const settled = await Promise.allSettled([
+        uringFs.writeFile(goodA, 'ok-a'),
+        uringFs.writeFile(detTarget, detBuf),
+        uringFs.writeFile(goodB, 'ok-b'),
+        uringFs.writeFile(goodC, 'ok-c'),
+      ]);
+      assert.equal(settled[0].status, 'fulfilled');
+      assert.equal(settled[1].status, 'rejected');
+      assert.equal(settled[1].reason.code, 'EINVAL');
+      assert.equal(settled[2].status, 'fulfilled');
+      assert.equal(settled[3].status, 'fulfilled');
+      assert.equal(await uringFs.readFile(goodA, 'utf8'), 'ok-a');
+
+      const lateDet = Buffer.allocUnsafeSlow(11);
+      lateDet.write('late-detach');
+      const pLate = Promise.allSettled([
+        uringFs.writeFile(goodA, 'ok-a2'),
+        uringFs.writeFile(goodB, 'ok-b2'),
+        uringFs.writeFile(goodC, 'ok-c2'),
+        uringFs.writeFile(detTarget2, lateDet),
+      ]);
+      lateDet.buffer.transfer();
+      const lateRes = await pLate;
+      assert.equal(lateRes[0].status, 'fulfilled');
+      assert.equal(lateRes[1].status, 'fulfilled');
+      assert.equal(lateRes[2].status, 'fulfilled');
+      assert.equal(lateRes[3].status, 'rejected');
+      assert.ok(lateRes[3].reason.code === 'EINVAL' || lateRes[3].reason instanceof TypeError);
+
+      const detU8 = new Uint8Array(new ArrayBuffer(8));
+      detU8.buffer.transfer();
+      await assert.rejects(() => uringFs.writeFiles([[detTarget, detU8]]), { code: 'EINVAL' });
+    }
+
+    // 3. Cross-request Buffer isolation in auto-batched readFile() & readFiles() + opt-in sharedSlab
+    const isoFiles = Array.from({ length: 8 }, (_, i) => path.join(hardenDir, `iso_${i}.bin`));
+    await uringFs.writeFiles(isoFiles.map((f, i) => [f, Buffer.alloc(32, 0x41 + i)]));
+    const isoAuto = await Promise.all(isoFiles.map((f) => uringFs.readFile(f)));
+    assert.notEqual(isoAuto[0].buffer, isoAuto[1].buffer);
+    assert.equal(isoAuto[0].byteLength, isoAuto[0].buffer.byteLength);
+    if (typeof structuredClone === 'function') {
+      const cloned = structuredClone(isoAuto[0], { transfer: [isoAuto[0].buffer] });
+      assert.equal(cloned[0], 0x41);
+      assert.equal(isoAuto[1][0], 0x42);
+    }
+    const isoBatchDefault = await uringFs.readFiles(isoFiles);
+    assert.notEqual(isoBatchDefault[0].buffer, isoBatchDefault[1].buffer);
+    const isoBatchShared = await uringFs.readFiles(isoFiles, { sharedSlab: true });
+    assert.equal(isoBatchShared.length, 8);
+    assert.equal(isoBatchShared[0][0], 0x41);
+    assert.equal(isoBatchShared[7][0], 0x48);
+
+    // 4. Duplicate paths in writeFiles() and auto-batched writeFile()
+    const dupPath = path.join(hardenDir, 'dup_overwrite.txt');
+    const dupEntries = Array.from({ length: 10 }, (_, i) => [dupPath, `seq-${i}`]);
+    await uringFs.writeFiles(dupEntries, { flag: 'w' });
+    assert.equal(await uringFs.readFile(dupPath, 'utf8'), 'seq-9');
+
+    const dupAppend = path.join(hardenDir, 'dup_append.txt');
+    await uringFs.writeFiles(
+      Array.from({ length: 10 }, (_, i) => [dupAppend, `${i},`]),
+      { flag: 'a' }
+    );
+    const dupAppendRes = await uringFs.readFile(dupAppend, 'utf8');
+    if (uringFs.isUringSupported()) {
+      assert.equal(dupAppendRes, '0,1,2,3,4,5,6,7,8,9,');
+    } else {
+      assert.equal(dupAppendRes.split(',').filter(Boolean).sort().join(','), '0,1,2,3,4,5,6,7,8,9');
+    }
+
+    const dupAuto = path.join(hardenDir, 'dup_auto.txt');
+    await Promise.all(Array.from({ length: 8 }, (_, i) => uringFs.writeFile(dupAuto, `auto-${i}`)));
+    assert.equal(await uringFs.readFile(dupAuto, 'utf8'), 'auto-7');
+
+    // 5. Fallback correctness: 'wx', 'a', flush: true, >64KB files, and /proc/self/stat
+    const wxPath = path.join(hardenDir, 'wx_unique.txt');
+    await uringFs.writeFiles([[wxPath, 'wx-ok']], { flag: 'wx', flush: true });
+    await assert.rejects(() => uringFs.writeFiles([[wxPath, 'wx-fail']], { flag: 'wx' }), { code: 'EEXIST' });
+
+    const bigBatchFiles = Array.from({ length: 6 }, (_, i) => path.join(hardenDir, `big_${i}.bin`));
+    const bigPayloads = bigBatchFiles.map((_, i) => Buffer.alloc(128 * 1024 + i * 17, 0x30 + i));
+    await uringFs.writeFiles(bigBatchFiles.map((p, i) => [p, bigPayloads[i]]), { flush: true });
+    const bigReadBack = await uringFs.readFiles(bigBatchFiles);
+    for (let i = 0; i < bigBatchFiles.length; i++) {
+      assert.equal(Buffer.compare(bigReadBack[i], bigPayloads[i]), 0);
+    }
+
+    if (process.platform === 'linux' && fs.existsSync('/proc/self/stat')) {
+      const procBatch = await uringFs.readFiles(['/proc/self/stat'], { encoding: 'utf8', optimisticReadSize: 0 });
+      assert.ok(procBatch[0].length > 0, 'Expected non-empty /proc/self/stat from readFiles');
+    }
+
+    // 6. readFiles(paths, { optimisticReadSize })
+    assert.deepEqual(await uringFs.readFiles(isoFiles.slice(0, 2), { encoding: 'utf8', optimisticReadSize: 0 }), [
+      Buffer.alloc(32, 0x41).toString('utf8'),
+      Buffer.alloc(32, 0x42).toString('utf8'),
+    ]);
+    assert.deepEqual(await uringFs.readFiles(isoFiles.slice(0, 2), { encoding: 'utf8', optimisticReadSize: 16 }), [
+      Buffer.alloc(32, 0x41).toString('utf8'),
+      Buffer.alloc(32, 0x42).toString('utf8'),
+    ]);
+    await assert.rejects(() => uringFs.readFiles(isoFiles.slice(0, 1), { optimisticReadSize: -1 }), { code: 'ERR_INVALID_ARG_VALUE' });
+    await assert.rejects(() => uringFs.readFiles(isoFiles.slice(0, 1), { optimisticReadSize: 1.5 }), { code: 'ERR_INVALID_ARG_VALUE' });
+
+    // 7. Large skewed batch stress: 2000 files (1 x 64KB + 1999 x 16B)
+    const skewDir = path.join(hardenDir, 'skew');
+    await uringFs.mkdir(skewDir, { recursive: true });
+    const skewPaths = Array.from({ length: 2000 }, (_, i) => path.join(skewDir, `s_${i}.bin`));
+    const skewPayloads = skewPaths.map((_, i) => (i === 0 ? Buffer.alloc(65536, 0x5a) : Buffer.from(`item-${String(i).padStart(4, '0')}-ok`)));
+    await uringFs.writeFiles(skewPaths.map((p, i) => [p, skewPayloads[i]]));
+    const skewOut = await uringFs.readFiles(skewPaths);
+    assert.equal(skewOut.length, 2000);
+    assert.equal(Buffer.compare(skewOut[0], skewPayloads[0]), 0);
+    assert.equal(Buffer.compare(skewOut[1999], skewPayloads[1999]), 0);
+
+    // 8. Abrupt process.exit(0) with in-flight sharded batch + worker_threads readFiles/writeFiles
+    const exitScript = `
+      const uringFs = require(${JSON.stringify(path.join(__dirname, '..'))});
+      const files = ${JSON.stringify(skewPaths.slice(0, 500))};
+      uringFs.readFiles(files);
+      uringFs.writeFiles(files.slice(0, 100).map((f) => [f + '.tmp', 'abc']));
+      process.exit(0);
+    `;
+    const exitRun = spawnSync(process.execPath, ['-e', exitScript], { encoding: 'utf8', timeout: 10000 });
+    assert.equal(exitRun.status, 0, `Abrupt exit failed: ${exitRun.stderr}`);
+
+    const wtBatchOut = await new Promise((resolve, reject) => {
+      const w = new Worker(`
+        const { parentPort, workerData } = require('node:worker_threads');
+        const ufs = require(workerData.root);
+        (async () => {
+          const p = workerData.file;
+          await ufs.writeFiles([[p, 'wt-batch-ok']]);
+          const res = await ufs.readFiles([p], 'utf8');
+          parentPort.postMessage(res[0]);
+        })().catch((e) => { throw e; });
+      `, { eval: true, workerData: { root: path.join(__dirname, '..'), file: path.join(hardenDir, 'wt_batch.txt') } });
+      w.on('message', resolve);
+      w.on('error', reject);
+    });
+    assert.equal(wtBatchOut, 'wt-batch-ok');
+
+    // 9. Edge cases: Buffer/URL paths, null-byte paths, invalid flag/mode, error message format, restrictions toggle
+    const urlPath = pathToFileURL(path.join(hardenDir, 'url_batch.txt'));
+    await uringFs.writeFiles([[Buffer.from(path.join(hardenDir, 'buf_batch.txt')), 'buf-ok'], [urlPath, 'url-ok']]);
+    assert.deepEqual(
+      await uringFs.readFiles([Buffer.from(path.join(hardenDir, 'buf_batch.txt')), urlPath], 'utf8'),
+      ['buf-ok', 'url-ok']
+    );
+    await assert.rejects(() => uringFs.readFiles(['bad\0path']), { code: 'ERR_INVALID_ARG_VALUE' });
+    await assert.rejects(() => uringFs.writeFiles([['bad\0path', 'x']]), { code: 'ERR_INVALID_ARG_VALUE' });
+    await assert.rejects(() => uringFs.writeFiles([], { flag: 'INVALID_FLAG' }), { code: 'ERR_INVALID_OPT_VALUE' });
+    await assert.rejects(() => uringFs.writeFiles([], { mode: -1 }), { code: 'ERR_OUT_OF_RANGE' });
+    await assert.rejects(() => uringFs.writeFiles([], { mode: 'bad' }), { code: 'ERR_OUT_OF_RANGE' });
+    await assert.rejects(
+      () => uringFs.readFiles([path.join(hardenDir, 'missing_err_msg.txt')]),
+      (err) => {
+        assert.equal(err.code, 'ENOENT');
+        assert.equal(err.syscall, 'open');
+        assert.ok(typeof err.errno === 'number' && err.errno < 0);
+        assert.doesNotMatch(err.message, /ENOENT: ENOENT/);
+        return true;
+      }
+    );
+
+    const prevRestr = uringFs.configure().restrictions;
+    try {
+      uringFs.configure({ restrictions: false });
+      await uringFs.writeFiles([[path.join(hardenDir, 'restr_toggle.txt'), 'rt-off']]);
+      uringFs.configure({ restrictions: true });
+      assert.deepEqual(await uringFs.readFiles([path.join(hardenDir, 'restr_toggle.txt')], 'utf8'), ['rt-off']);
+    } finally {
+      uringFs.configure({ restrictions: prevRestr });
+    }
+  });
 });

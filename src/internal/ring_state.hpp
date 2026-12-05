@@ -670,6 +670,16 @@ static bool ReinitIdleRing(RingContext* ctx, bool is_credential_reset = false) {
         ctx->ring_restrictions_supported = false;
         ctx->restricted_opcodes_count = 0;
         ctx->direct_slots.Reset();
+        if (ctx->shard_pool) {
+            ctx->shard_pool->StopThreads();
+            uv_async_t* ah = ctx->shard_pool->TakeAsyncHandle();
+            if (ah != nullptr) {
+                ah->data = ctx;
+                ctx->pending_uv_closes++;
+                uv_close(reinterpret_cast<uv_handle_t*>(ah), RingContext::OnUvHandleClosed);
+            }
+            ctx->shard_pool.reset();
+        }
         if (is_credential_reset) {
             ctx->unsupported_reason = std::string("Failed to reinitialize io_uring after UID/GID change: ") + uv_strerror(ret);
         }
@@ -684,7 +694,16 @@ static bool ReinitIdleRing(RingContext* ctx, bool is_credential_reset = false) {
 
     InitPollHandle(ctx);
     if (ctx->shard_pool) {
-        ctx->shard_pool->ReinitRings(ctx->restrictions_enabled_config);
+        if (!ctx->shard_pool->ReinitRings(ctx->restrictions_enabled_config, ctx->ring_restrictions_supported)) {
+            ctx->shard_pool->StopThreads();
+            uv_async_t* ah = ctx->shard_pool->TakeAsyncHandle();
+            if (ah != nullptr) {
+                ah->data = ctx;
+                ctx->pending_uv_closes++;
+                uv_close(reinterpret_cast<uv_handle_t*>(ah), RingContext::OnUvHandleClosed);
+            }
+            ctx->shard_pool.reset();
+        }
     }
     return true;
 }

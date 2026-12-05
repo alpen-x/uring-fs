@@ -354,15 +354,15 @@ export function readFile(
 
 export function readFiles(
   paths: PathLike[],
-  options?: { encoding?: null; signal?: AbortSignal; strict?: boolean; fallback?: FallbackStrategy; optimisticReadSize?: number } | null
+  options?: { encoding?: null; signal?: AbortSignal; strict?: boolean; fallback?: FallbackStrategy; optimisticReadSize?: number; sharedSlab?: boolean } | null
 ): Promise<Buffer[]>;
 export function readFiles(
   paths: PathLike[],
-  options: BufferEncoding | { encoding: BufferEncoding; signal?: AbortSignal; strict?: boolean; fallback?: FallbackStrategy; optimisticReadSize?: number }
+  options: BufferEncoding | { encoding: BufferEncoding; signal?: AbortSignal; strict?: boolean; fallback?: FallbackStrategy; optimisticReadSize?: number; sharedSlab?: boolean }
 ): Promise<string[]>;
 export function readFiles(
   paths: PathLike[],
-  options?: BufferEncoding | UringReadOptions | null
+  options?: BufferEncoding | (UringReadOptions & { sharedSlab?: boolean }) | null
 ): Promise<Array<Buffer | string>>;
 
 export function readAt(

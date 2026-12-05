@@ -65,6 +65,10 @@ Napi::Value SetRestrictionsConfig(const Napi::CallbackInfo& info) {
     return Napi::Boolean::New(env, false);
 }
 
+Napi::Value IsShardPoolAvailable(const Napi::CallbackInfo& info) {
+    return Napi::Boolean::New(info.Env(), false);
+}
+
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("isSupported", Napi::Function::New(env, IsSupported));
     exports.Set("getUnsupportedReason", Napi::Function::New(env, GetUnsupportedReason));
@@ -74,6 +78,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
 #endif
     exports.Set("probeDisallowedOpcode", Napi::Function::New(env, ProbeDisallowedOpcode));
     exports.Set("setRestrictionsConfig", Napi::Function::New(env, SetRestrictionsConfig));
+    exports.Set("isShardPoolAvailable", Napi::Function::New(env, IsShardPoolAvailable));
     return exports;
 }
 
