@@ -23,7 +23,7 @@ When a server performs CPU-bound thread-pool work (such as password hashing, TLS
 6. **Zero-Copy V8 Buffer Handoff & In-Kernel `splice` Copy:**
    - `readFile` uses a hot pre-faulted buffer pool for small reads and zero-copy V8 external buffer handoff for large reads.
    - `copyFile` uses `io_uring_prep_splice` (`IORING_OP_SPLICE`) to move bytes directly between file descriptors inside the Linux kernel page cache with **zero user-space memory allocation**.
-7. **CVE-2024-22017 Credential Guard:** Tracks `geteuid()` / `getegid()` per batch and automatically resets the ring if process privileges change.
+7. **CVE-2024-22017 Credential Guard:** Verifies `geteuid()` / `getegid()` on every native operation (no per-tick cache) and automatically resets the ring if process privileges change.
 8. **3-Tier Pluggable Fallback System:** Works everywhere (macOS, Windows, restricted Docker) with your choice of:
    - `'fs'` (default): `node:fs/promises`
    - `'worker'`: Built-in dedicated `worker_threads` I/O pool (still isolated from `libuv`'s 4-thread pool!)
