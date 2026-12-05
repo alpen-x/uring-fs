@@ -601,7 +601,6 @@ static void DrainPendingQueue(RingContext* ctx) {
 static void OnPrepareFlush(uv_prepare_t* handle) {
     RingContext* ctx = static_cast<RingContext*>(handle->data);
     if (!ctx || ctx->shutting_down) return;
-    ctx->creds_checked_this_tick = false;
     DrainPendingQueue(ctx);
     FlushSubmissions(ctx);
     if (ctx->pending_queue.empty() && ctx->pending_pair2_queue.empty() && ctx->unsubmitted_sqes == 0) {
@@ -612,7 +611,6 @@ static void OnPrepareFlush(uv_prepare_t* handle) {
 static void OnCheckFlush(uv_check_t* handle) {
     RingContext* ctx = static_cast<RingContext*>(handle->data);
     if (!ctx || ctx->shutting_down) return;
-    ctx->creds_checked_this_tick = false;
     DrainPendingQueue(ctx);
     FlushSubmissions(ctx);
     if (ctx->pending_queue.empty() && ctx->pending_pair2_queue.empty() && ctx->unsubmitted_sqes == 0) {

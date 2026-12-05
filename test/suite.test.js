@@ -3697,6 +3697,18 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
         Error.captureStackTrace = origCapture;
       }
     }
+
+    // 33F: CVE-2024-22017 same-tick credential check (no per-tick cache short-circuit)
+    const ringStateSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'internal', 'ring_state.hpp'), 'utf8');
+    assert.equal(ringStateSrc.includes('creds_checked_this_tick'), false, 'EnsureCredentialsSafe must not cache credentials per tick');
+    const sameTickFile = path.join(wtDir, 'same-tick-creds.txt');
+    await uringFs.writeFile(sameTickFile, 'ok');
+    const [rA, rB] = await Promise.all([
+      uringFs.readFile(sameTickFile, 'utf8'),
+      uringFs.stat(sameTickFile),
+    ]);
+    assert.equal(rA, 'ok');
+    assert.equal(rB.size, 2);
   });
 
   test('34. Sharded Multi-Ring Reactor, Microtask Auto-Batching, and readFiles/writeFiles Batch Slab APIs', async () => {

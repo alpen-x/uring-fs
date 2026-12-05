@@ -190,7 +190,6 @@ struct RingContext {
 
     uid_t ring_euid = 0;
     gid_t ring_egid = 0;
-    bool creds_checked_this_tick = false;
 
     uint64_t active_requests = 0;
     uint32_t in_flight_sqes = 0;
@@ -306,7 +305,6 @@ struct RingContext {
         active_requests = 0;
         in_flight_sqes = 0;
         unsubmitted_sqes = 0;
-        creds_checked_this_tick = false;
 #ifdef URING_FS_ENABLE_FAULT_INJECTION
         fault_injection = FaultInjectionConfig{};
 #endif
@@ -438,11 +436,15 @@ inline IORequest::IORequest(RingContext* c, Napi::Env e, OperationType o, Reques
     stx.stx_mode = 0;
     stx.stx_size = 0;
     prev_live = nullptr;
-    next_live = ctx->live_requests_head;
-    if (ctx->live_requests_head != nullptr) {
-        ctx->live_requests_head->prev_live = this;
+    if (ctx != nullptr) {
+        next_live = ctx->live_requests_head;
+        if (ctx->live_requests_head != nullptr) {
+            ctx->live_requests_head->prev_live = this;
+        }
+        ctx->live_requests_head = this;
+    } else {
+        next_live = nullptr;
     }
-    ctx->live_requests_head = this;
 }
 
 inline IORequest::~IORequest() {
@@ -517,7 +519,6 @@ static void ArmPrepareHookIfNeeded(RingContext* ctx) {
 }
 
 static void FlushSubmissions(RingContext* ctx) {
-    ctx->creds_checked_this_tick = false;
     if (ctx->unsubmitted_sqes == 0 || !ctx->ring_supported) {
         return;
     }
@@ -650,7 +651,6 @@ static void UnrefEventLoopIfIdle(RingContext* ctx) {
 // handles are active. Used both for credential resets (CVE-2024-22017) and runtime configure({ restrictions }).
 static bool ReinitIdleRing(RingContext* ctx, bool is_credential_reset = false) {
     if (!ctx || !ctx->ring_supported) return false;
-    ctx->creds_checked_this_tick = false;
 
     if (ctx->unsubmitted_sqes > 0) {
         FlushSubmissions(ctx);
@@ -694,22 +694,13 @@ static bool ReinitIdleRing(RingContext* ctx, bool is_credential_reset = false) {
 static bool EnsureCredentialsSafe(RingContext* ctx) {
     if (!ctx || !ctx->ring_supported) return false;
 
-    if (__builtin_expect(ctx->creds_checked_this_tick, 1)) {
-        return true;
-    }
-
     uid_t cur_uid = geteuid();
     gid_t cur_gid = getegid();
     if (cur_uid == ctx->ring_euid && cur_gid == ctx->ring_egid) {
-        ctx->creds_checked_this_tick = true;
         return true;
     }
 
-    bool ok = ReinitIdleRing(ctx, true);
-    if (ok) {
-        ctx->creds_checked_this_tick = true;
-    }
-    return ok;
+    return ReinitIdleRing(ctx, true);
 }
 
 #endif // URING_FS_INTERNAL_RING_STATE_HPP
