@@ -11,6 +11,20 @@ const builtAddonPath = path.join(rootDir, 'build', 'Release', 'uring_fs.node');
 
 const shouldRebuild = process.argv.includes('--rebuild') || !fs.existsSync(builtAddonPath);
 
+if (process.platform === 'linux' && process.env.URING_FS_REQUIRE_STATIC_LIBURING === '1') {
+  const staticCandidates = [
+    '/usr/lib/x86_64-linux-gnu/liburing.a',
+    '/usr/lib/aarch64-linux-gnu/liburing.a',
+    '/usr/lib/liburing.a',
+    '/usr/local/lib/liburing.a',
+    '/usr/lib64/liburing.a',
+  ];
+  if (!staticCandidates.some((p) => fs.existsSync(p))) {
+    console.error('[uring-fs] FATAL: URING_FS_REQUIRE_STATIC_LIBURING=1 but static liburing.a was not found.');
+    process.exit(1);
+  }
+}
+
 if (shouldRebuild) {
   console.log('[uring-fs] Building native addon via node-gyp rebuild...');
   const res = spawnSync('node-gyp', ['rebuild'], {

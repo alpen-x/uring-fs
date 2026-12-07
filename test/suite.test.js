@@ -2064,18 +2064,23 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
         }
       }
 
-      // C. Static liburing.a & ELF dynamic symbol hiding (0 exported io_uring_* symbols)
+      // C. Static liburing.a & ELF dynamic symbol hiding (0 exported io_uring_* / internal C++ symbols, Full RELRO)
       if (fs.existsSync(buildPath)) {
         const nmRes = spawnSync('nm', ['-D', buildPath], { encoding: 'utf8' });
         if (nmRes.status === 0) {
           const leakedUringSymbols = nmRes.stdout
             .split('\n')
-            .filter((line) => line.includes('io_uring_'));
+            .filter((line) => !/^\s+U\s+/.test(line) && (line.includes('io_uring_') || line.includes('ShardedRingPool') || /\b_ZNSt/.test(line)));
           assert.equal(
             leakedUringSymbols.length,
             0,
-            `Expected 0 exported io_uring_* symbols in .dynsym, found: ${leakedUringSymbols.join(', ')}`
+            `Expected 0 exported io_uring_*/internal C++ symbols in .dynsym, found: ${leakedUringSymbols.join(', ')}`
           );
+        }
+        const readelfRes = spawnSync('readelf', ['-d', buildPath], { encoding: 'utf8' });
+        if (readelfRes.status === 0) {
+          assert.match(readelfRes.stdout, /BIND_NOW/, 'Expected Full RELRO (BIND_NOW) in ELF dynamic section');
+          assert.doesNotMatch(readelfRes.stdout, /liburing\.so/, 'Expected static liburing.a (no NEEDED liburing.so)');
         }
       }
     }

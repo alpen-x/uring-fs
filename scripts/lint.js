@@ -178,7 +178,11 @@ async function main() {
             }
           }
         }
+      } else if (process.env.CI) {
+        fail('C++ static check skipped in CI: missing node-addon-api or node headers.');
       }
+    } else if (process.env.CI) {
+      fail('C++ static check skipped in CI: g++ not found.');
     }
   }
 
