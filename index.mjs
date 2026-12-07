@@ -2,6 +2,7 @@ import cjsModule from './index.js';
 
 export const {
   readFile,
+  readFiles,
   readAt,
   readBatchAt,
   readv,
@@ -23,6 +24,7 @@ export const {
   POSIX_FADV_DONTNEED,
   POSIX_FADV_NOREUSE,
   writeFile,
+  writeFiles,
   appendFile,
   copyFile,
   stat,

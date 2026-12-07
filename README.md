@@ -43,6 +43,20 @@ When a server performs CPU-bound thread-pool work (such as password hashing, TLS
 | **Mixed Server Load (20x 128 KB + `pbkdf2`)**<br>`uring-fs` vs `node:fs/promises` | **`0.70 ms`** vs `1.62 ms`*<br>**(2.3x faster)** | **`0.68 ms`** vs `95.44 ms`<br>**(139.6x faster)** | **`0.66 ms`** vs `77.48 ms`<br>**(117.6x faster)** | **`0.85 ms`** vs `69.02 ms`<br>**(81.5x faster)** |
 | **Thread-Pool Starvation Latency**<br>`uring-fs` vs `node:fs/promises` | **`0.54 ms`** vs `1.83 ms`*<br>*(3x faster)* | **`0.24 ms`** vs `232.88 ms`<br>**(990x faster)** | **`0.82 ms`** vs `199.62 ms`<br>**(244x faster)** | **`0.23 ms`** vs `186.20 ms`<br>**(816x faster)** |
 
+### `v1.4.0` Sharded Batch Lab (`bench/lab.js`, Node `v22.17.0`, Linux 6.8)
+
+| Workload | `node:fs/promises` | `uring-fs` (`readFile`/`writeFile` auto-batch) | `uring-fs` (`readFiles`/`writeFiles`) |
+| :--- | :---: | :---: | :---: |
+| **Warm Reads (1,000 × 4 KB)** | `17.72 ms` | **`3.32 ms`** *(5.3x faster)* | **`2.02 ms`** *(8.8x faster, CPU `34.5 ms` vs `283.7 ms`)* |
+| **Cold NVMe Reads (1,000 × 4 KB)** | `23.54 ms` | **`4.98 ms`** *(4.7x faster)* | **`4.56 ms`** *(5.2x faster)* |
+| **Concurrent Writes (1,000 × 4 KB)** | `8.95 ms` *(100% ELU)* | **`4.78 ms`** *(34.5% ELU)* | **`4.45 ms`** *(2.0x faster, 20.8% ELU)* |
+| **Starvation (4× `pbkdf2` + 100 × 4 KB)** | `57.65 ms` | — | **`0.44 ms`** *(130x faster)* |
+
+> **Batch APIs & Trade-offs (`readFiles` / `writeFiles`):**
+> - Use `readFiles(paths, options?)` and `writeFiles(entries, options?)` for explicit multi-file workloads (e.g., asset loaders, CAS, dataset shards).
+> - By default, `readFiles()` returns isolated per-file `Buffer`s. Pass `{ sharedSlab: true }` for zero-copy `Buffer` views over a shared slab `ArrayBuffer` (do not transfer via `structuredClone`/`postMessage` or mutate shared backing memory).
+> - For large medium-sized warm reads (`100 × 128 KB`), isolated slab copying (`4.51 ms`) trades extra `memcpy` safety for isolation compared to `node:fs/promises` (`1.98 ms`); use `{ sharedSlab: true }` or `open()` + `fh.read()` for zero-copy large-file streaming.
+
 *\*Note: Early Node 20.6–20.11 releases had experimental internal `libuv` `io_uring` enabled before it was disabled in Node 20.11.1+ due to `CVE-2024-22017`. Even against `libuv`'s own internal `io_uring`, `uring-fs` is ~2.3x–3x faster while remaining protected against `CVE-2024-22017`.*
 
 *\*\*Note on uncontended microbenchmarks: On Linux warm page cache with an idle `libuv` thread pool, Node 26's updated `fs/promises` path (`open + fstat + read + close in one thread pool round trip`) can dispatch across 4 idle worker threads faster in raw wall-clock microbenchmarks, whereas under realistic mixed server or crypto/zlib thread-pool contention `uring-fs` remains **81x–990x faster** across Node.js 22, 24, and 26.*

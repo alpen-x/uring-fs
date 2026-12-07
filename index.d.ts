@@ -352,6 +352,37 @@ export function readFile(
   options?: BufferEncoding | UringReadOptions | null
 ): Promise<Buffer | string>;
 
+/**
+ * Batch-reads multiple files using the 4-shard C++ `io_uring` pool (with contiguous shard partitioning).
+ * By default, each returned `Buffer` is isolated (`sharedSlab: false`). Passing `{ sharedSlab: true }`
+ * returns zero-copy `Buffer` views over a shared slab `ArrayBuffer` — do not transfer them via
+ * `structuredClone`/`postMessage` or mutate shared backing memory.
+ */
+export function readFiles(
+  paths: PathLike[],
+  options?: { encoding?: null; signal?: AbortSignal; strict?: boolean; fallback?: FallbackStrategy; optimisticReadSize?: number; sharedSlab?: boolean } | null
+): Promise<Buffer[]>;
+/**
+ * Batch-reads multiple files using the 4-shard C++ `io_uring` pool (with contiguous shard partitioning).
+ * By default, each returned `Buffer` is isolated (`sharedSlab: false`). Passing `{ sharedSlab: true }`
+ * returns zero-copy `Buffer` views over a shared slab `ArrayBuffer` — do not transfer them via
+ * `structuredClone`/`postMessage` or mutate shared backing memory.
+ */
+export function readFiles(
+  paths: PathLike[],
+  options: BufferEncoding | { encoding: BufferEncoding; signal?: AbortSignal; strict?: boolean; fallback?: FallbackStrategy; optimisticReadSize?: number; sharedSlab?: boolean }
+): Promise<string[]>;
+/**
+ * Batch-reads multiple files using the 4-shard C++ `io_uring` pool (with contiguous shard partitioning).
+ * By default, each returned `Buffer` is isolated (`sharedSlab: false`). Passing `{ sharedSlab: true }`
+ * returns zero-copy `Buffer` views over a shared slab `ArrayBuffer` — do not transfer them via
+ * `structuredClone`/`postMessage` or mutate shared backing memory.
+ */
+export function readFiles(
+  paths: PathLike[],
+  options?: BufferEncoding | (UringReadOptions & { sharedSlab?: boolean }) | null
+): Promise<Array<Buffer | string>>;
+
 export function readAt(
   path: PathLike,
   offset: number,
@@ -374,6 +405,11 @@ export function readAt(
 export function writeFile(
   path: PathLike,
   data: string | Buffer | NodeJS.ArrayBufferView,
+  options?: BufferEncoding | UringWriteOptions | null
+): Promise<void>;
+
+export function writeFiles(
+  entries: Array<{ path: PathLike; data: string | Buffer | NodeJS.ArrayBufferView } | [PathLike, string | Buffer | NodeJS.ArrayBufferView]>,
   options?: BufferEncoding | UringWriteOptions | null
 ): Promise<void>;
 
@@ -566,8 +602,10 @@ declare const _default: {
   POSIX_FADV_DONTNEED: typeof POSIX_FADV_DONTNEED;
   POSIX_FADV_NOREUSE: typeof POSIX_FADV_NOREUSE;
   readFile: typeof readFile;
+  readFiles: typeof readFiles;
   readAt: typeof readAt;
   writeFile: typeof writeFile;
+  writeFiles: typeof writeFiles;
   appendFile: typeof appendFile;
   copyFile: typeof copyFile;
   stat: typeof stat;
