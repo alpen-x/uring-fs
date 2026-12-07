@@ -186,6 +186,37 @@ async function main() {
     }
   }
 
+  // 5. Production File Modularity Gate (<= 600 lines for all JS/C++ production files)
+  const MAX_SOURCE_LINES = 600;
+  const prodFiles = [
+    path.join(rootDir, 'index.js'),
+    path.join(rootDir, 'index.mjs'),
+  ];
+  for (const dirRel of ['lib', 'src', path.join('src', 'internal')]) {
+    const fullDir = path.join(rootDir, dirRel);
+    if (fs.existsSync(fullDir)) {
+      for (const entry of fs.readdirSync(fullDir)) {
+        if (entry.endsWith('.js') || entry.endsWith('.cc') || entry.endsWith('.hpp')) {
+          prodFiles.push(path.join(fullDir, entry));
+        }
+      }
+    }
+  }
+  let maxProdLines = 0;
+  let maxProdRel = '';
+  const prodSources = await Promise.all(prodFiles.map((f) => uringFs.readFile(f, 'utf8')));
+  for (let i = 0; i < prodFiles.length; i++) {
+    const lineCount = prodSources[i].split('\n').length - (prodSources[i].endsWith('\n') ? 1 : 0);
+    const rel = path.relative(rootDir, prodFiles[i]);
+    if (lineCount > maxProdLines) {
+      maxProdLines = lineCount;
+      maxProdRel = rel;
+    }
+    if (lineCount > MAX_SOURCE_LINES) {
+      fail(`Modularity limit exceeded in ${rel}: ${lineCount} lines (max ${MAX_SOURCE_LINES}).`);
+    }
+  }
+
   if (errors > 0) {
     console.error(`[lint] Failed with ${errors} error(s).`);
     process.exit(1);
@@ -193,7 +224,7 @@ async function main() {
 
   const ringStats = uringFs.getRingStats();
   console.log(
-    `[lint] Passed (${jsFiles.length} JS/MJS files, ${cjsExports.length} CJS/ESM/TS exports, C++ -Werror static check, uring-fs dogfooding: backend=${uringFs.getActiveBackend()}, sqes=${ringStats.totalSqesPrepared}).`
+    `[lint] Passed (${jsFiles.length} JS/MJS files, ${cjsExports.length} CJS/ESM/TS exports, C++ -Werror static check, maxFile=${maxProdRel}:${maxProdLines}L<=${MAX_SOURCE_LINES}L, uring-fs dogfooding: backend=${uringFs.getActiveBackend()}, sqes=${ringStats.totalSqesPrepared}).`
   );
 }
 
