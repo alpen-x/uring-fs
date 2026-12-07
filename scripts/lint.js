@@ -136,7 +136,9 @@ async function main() {
       } catch {}
 
       const nodeHeaderCandidates = [
+        path.resolve(process.execPath, '..', '..', 'include', 'node'),
         path.join(process.env.HOME || '', '.cache', 'node-gyp', process.versions.node, 'include', 'node'),
+        '/usr/local/include/node',
         '/usr/include/node',
       ];
       let nodeInclude = undefined;
@@ -144,6 +146,13 @@ async function main() {
         if (await uringFs.exists(path.join(candidate, 'node_api.h'))) {
           nodeInclude = candidate;
           break;
+        }
+      }
+      if (!nodeInclude && process.env.CI) {
+        spawnSync('npx', ['--no-install', 'node-gyp', 'install'], { cwd: rootDir, encoding: 'utf8' });
+        const cacheCandidate = path.join(process.env.HOME || '', '.cache', 'node-gyp', process.versions.node, 'include', 'node');
+        if (await uringFs.exists(path.join(cacheCandidate, 'node_api.h'))) {
+          nodeInclude = cacheCandidate;
         }
       }
 
