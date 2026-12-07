@@ -2413,12 +2413,21 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
       'src/addon.cc',
       'src/internal/uring_compat.hpp',
       'src/internal/ring_types.hpp',
+      'src/internal/ring_tables.hpp',
+      'src/internal/shard_slab.hpp',
+      'src/internal/shard_fallbacks.hpp',
+      'src/internal/shard_ops.hpp',
+      'src/internal/sharded_ring_pool.hpp',
       'src/internal/ring_state.hpp',
+      'src/internal/ring_lifecycle.hpp',
+      'src/internal/sqe_prep.hpp',
       'src/internal/scheduler.hpp',
       'src/internal/completions_linked.hpp',
+      'src/internal/completions_unlinked_read.hpp',
       'src/internal/completions_stages.hpp',
       'src/internal/ring_loop.hpp',
       'src/internal/napi_ops_path.hpp',
+      'src/internal/napi_ops_batch.hpp',
       'src/internal/napi_ops_handle.hpp',
       'index.js',
       'lib/libc.js',
@@ -3705,7 +3714,9 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
 
     // 33F: CVE-2024-22017 same-tick credential check (no per-tick cache short-circuit)
     const ringStateSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'internal', 'ring_state.hpp'), 'utf8');
+    const ringLifecycleSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'internal', 'ring_lifecycle.hpp'), 'utf8');
     assert.equal(ringStateSrc.includes('creds_checked_this_tick'), false, 'EnsureCredentialsSafe must not cache credentials per tick');
+    assert.equal(ringLifecycleSrc.includes('creds_checked_this_tick'), false, 'EnsureCredentialsSafe must not cache credentials per tick');
     const sameTickFile = path.join(wtDir, 'same-tick-creds.txt');
     await uringFs.writeFile(sameTickFile, 'ok');
     const [rA, rB] = await Promise.all([

@@ -6,6 +6,7 @@
 #include "internal/completions_stages.hpp"
 #include "internal/ring_loop.hpp"
 #include "internal/napi_ops_path.hpp"
+#include "internal/napi_ops_batch.hpp"
 #include "internal/napi_ops_handle.hpp"
 
 Napi::Value IsSupported(const Napi::CallbackInfo& info) {
