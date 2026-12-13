@@ -15,13 +15,14 @@ static inline bool CancelIORequestByToken(RingContext* ctx, uint64_t token) {
     if (!req || req->cancel_requested) {
         return false;
     }
-    req->cancel_requested = true;
 
-    // Case A: Request is still sitting in pending_queue (no SQE submitted yet).
+    // Case A: Request is still sitting in pending_queue or pending_pair2_queue (no SQE submitted yet).
     if (!req->is_linked_chain && req->pending_linked_cqes == 0) {
-        for (auto qit = ctx->pending_queue.begin(); qit != ctx->pending_queue.end(); ++qit) {
-            if (*qit == req) {
-                ctx->pending_queue.erase(qit);
+        auto cancel_from_queue = [&](std::deque<IORequest*>& q) -> bool {
+            for (auto qit = q.begin(); qit != q.end(); ++qit) {
+                if (*qit != req) continue;
+                q.erase(qit);
+                req->cancel_requested = true;
                 req->saved_errno = ECANCELED;
                 req->failed_syscall = "cancel";
                 {
@@ -29,6 +30,14 @@ static inline bool CancelIORequestByToken(RingContext* ctx, uint64_t token) {
                     req->deferred.Reject(
                         CreateErrnoError(req->env, ECANCELED, "cancel", req->path, req->dest_path)
                     );
+                }
+                if (req->owns_descriptor && req->direct_slot >= 0) {
+                    if (req->open_succeeded || req->stage == STAGE_CLOSE_DIRECT) {
+                        EnqueueAsyncCloseDirect(ctx, req->direct_slot);
+                    } else {
+                        ctx->direct_slots.Free(req->direct_slot);
+                    }
+                    req->direct_slot = -1;
                 }
                 if (req->owns_dir_fd && req->dir_fd >= 0) {
                     EnqueueAsyncClose(ctx, req->dir_fd);
@@ -43,6 +52,10 @@ static inline bool CancelIORequestByToken(RingContext* ctx, uint64_t token) {
                 UnrefEventLoopIfIdle(ctx);
                 return true;
             }
+            return false;
+        };
+        if (cancel_from_queue(ctx->pending_pair2_queue) || cancel_from_queue(ctx->pending_queue)) {
+            return true;
         }
     }
 
@@ -55,6 +68,7 @@ static inline bool CancelIORequestByToken(RingContext* ctx, uint64_t token) {
     if (!sqe) {
         return false;
     }
+    req->cancel_requested = true;
     io_uring_prep_cancel64(sqe, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(req)), 0);
     io_uring_sqe_set_data64(sqe, 0ULL);
     ctx->unsubmitted_sqes++;

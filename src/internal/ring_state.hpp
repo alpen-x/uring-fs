@@ -94,46 +94,38 @@ struct RingContext {
         }
     }
 
-    inline void Shutdown(napi_env env, napi_async_cleanup_hook_handle cleanup_handle = nullptr) {
-        shutting_down = true;
+    template <typename HandleT>
+    inline void CloseUvHandle(HandleT*& handle) noexcept {
+        if (handle == nullptr) return;
+        HandleT* h = handle;
+        handle = nullptr;
+        h->data = this;
+        pending_uv_closes++;
+        uv_close(reinterpret_cast<uv_handle_t*>(h), OnUvHandleClosed);
+    }
+
+    inline void TeardownShardPool() {
         if (shard_pool) {
             shard_pool->StopThreads();
             uv_async_t* ah = shard_pool->TakeAsyncHandle();
-            if (ah != nullptr) {
-                ah->data = this;
-                pending_uv_closes++;
-                uv_close(reinterpret_cast<uv_handle_t*>(ah), OnUvHandleClosed);
-            }
+            CloseUvHandle(ah);
             shard_pool.reset();
         }
+    }
+
+    inline void Shutdown(napi_env env, napi_async_cleanup_hook_handle cleanup_handle = nullptr) {
+        shutting_down = true;
+        TeardownShardPool();
         if (handles_initialized) {
             if (flush_hooks_active) {
                 if (prepare_handle) uv_prepare_stop(prepare_handle);
                 if (check_handle) uv_check_stop(check_handle);
                 flush_hooks_active = false;
             }
-            if (prepare_handle) {
-                uv_prepare_t* h = prepare_handle;
-                prepare_handle = nullptr;
-                h->data = this;
-                pending_uv_closes++;
-                uv_close(reinterpret_cast<uv_handle_t*>(h), OnUvHandleClosed);
-            }
-            if (check_handle) {
-                uv_check_t* h = check_handle;
-                check_handle = nullptr;
-                h->data = this;
-                pending_uv_closes++;
-                uv_close(reinterpret_cast<uv_handle_t*>(h), OnUvHandleClosed);
-            }
-            if (poll_handle) {
-                uv_poll_t* h = poll_handle;
-                poll_handle = nullptr;
-                h->data = this;
-                uv_poll_stop(h);
-                pending_uv_closes++;
-                uv_close(reinterpret_cast<uv_handle_t*>(h), OnUvHandleClosed);
-            }
+            CloseUvHandle(prepare_handle);
+            CloseUvHandle(check_handle);
+            if (poll_handle) uv_poll_stop(poll_handle);
+            CloseUvHandle(poll_handle);
             handles_initialized = false;
         }
         if (ring_supported) {

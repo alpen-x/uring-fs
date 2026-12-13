@@ -79,11 +79,11 @@ static inline void PackStatxToDoubles(const struct statx& stx, double* dst) {
     dst[8] = static_cast<double>(stx.stx_nlink);
     dst[9] = static_cast<double>(stx.stx_blksize);
     dst[10] = static_cast<double>(stx.stx_blocks);
-    dst[11] = static_cast<double>(stx.stx_atime.tv_sec) * 1000.0 + static_cast<double>(stx.stx_atime.tv_nsec) / 1e6;
-    dst[12] = static_cast<double>(stx.stx_mtime.tv_sec) * 1000.0 + static_cast<double>(stx.stx_mtime.tv_nsec) / 1e6;
-    dst[13] = static_cast<double>(stx.stx_ctime.tv_sec) * 1000.0 + static_cast<double>(stx.stx_ctime.tv_nsec) / 1e6;
+    dst[11] = TimespecToMs(stx.stx_atime.tv_sec, stx.stx_atime.tv_nsec);
+    dst[12] = TimespecToMs(stx.stx_mtime.tv_sec, stx.stx_mtime.tv_nsec);
+    dst[13] = TimespecToMs(stx.stx_ctime.tv_sec, stx.stx_ctime.tv_nsec);
     dst[14] = (stx.stx_mask & STATX_BTIME)
-        ? (static_cast<double>(stx.stx_btime.tv_sec) * 1000.0 + static_cast<double>(stx.stx_btime.tv_nsec) / 1e6)
+        ? TimespecToMs(stx.stx_btime.tv_sec, stx.stx_btime.tv_nsec)
         : dst[13];
     dst[15] = 0.0;
 }
@@ -100,9 +100,9 @@ static inline void PackPosixStatToDoubles(const struct stat& st, double* dst) {
     dst[8] = static_cast<double>(st.st_nlink);
     dst[9] = static_cast<double>(st.st_blksize);
     dst[10] = static_cast<double>(st.st_blocks);
-    dst[11] = static_cast<double>(st.st_atim.tv_sec) * 1000.0 + static_cast<double>(st.st_atim.tv_nsec) / 1e6;
-    dst[12] = static_cast<double>(st.st_mtim.tv_sec) * 1000.0 + static_cast<double>(st.st_mtim.tv_nsec) / 1e6;
-    dst[13] = static_cast<double>(st.st_ctim.tv_sec) * 1000.0 + static_cast<double>(st.st_ctim.tv_nsec) / 1e6;
+    dst[11] = TimespecToMs(st.st_atim.tv_sec, st.st_atim.tv_nsec);
+    dst[12] = TimespecToMs(st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
+    dst[13] = TimespecToMs(st.st_ctim.tv_sec, st.st_ctim.tv_nsec);
     dst[14] = dst[13];
     dst[15] = 0.0;
 }
@@ -143,14 +143,18 @@ struct ScopedFd {
     }
 };
 
+struct alignas(64) ShardWalkBuffers {
+    std::vector<ReaddirRawEntry> entries;
+    std::vector<double> stats;
+};
+
 struct ParallelWalkState {
     std::mutex mtx;
     std::condition_variable cv;
     ScopedFd root_fd;
     std::deque<std::string> pending_dirs;
     std::vector<std::string> rm_subdirs;
-    std::vector<ReaddirRawEntry> shard_entries[SHARD_COUNT];
-    std::vector<double> shard_stats[SHARD_COUNT];
+    ShardWalkBuffers shards[SHARD_COUNT];
     uint32_t active_workers = 0;
     bool init_done = false;
     bool early_done = false;
@@ -158,6 +162,10 @@ struct ParallelWalkState {
     std::atomic<int> first_err{0};
     std::atomic<uint32_t> finished_shards{0};
 };
+
+[[nodiscard]] static inline bool IsRetryableRingErrno(int pos_err) noexcept {
+    return pos_err == EAGAIN || pos_err == EINTR || pos_err == ENOSYS;
+}
 
 struct BatchFileItem {
     std::string path;
@@ -201,7 +209,7 @@ struct alignas(64) ShardSlab {
         return *this;
     }
 
-    inline bool ReserveExtra(size_t extra) {
+    [[nodiscard]] inline bool ReserveExtra(size_t extra) {
         if (extra == 0) return true;
         if (extra > MAX_SHARD_SLAB_BYTES || len > MAX_SHARD_SLAB_BYTES - extra) {
             return false;
@@ -226,7 +234,7 @@ struct alignas(64) ShardSlab {
         return true;
     }
 
-    inline bool Append(const char* src, size_t n, size_t* out_offset) {
+    [[nodiscard]] inline bool Append(const char* src, size_t n, size_t* out_offset) {
         *out_offset = len;
         if (n == 0) return true;
         if (!ReserveExtra(n)) return false;
@@ -250,7 +258,6 @@ struct ShardedBatchJob {
     Napi::Promise::Deferred deferred;
     BatchJobKind kind = BATCH_JOB_READ;
     PosixOffloadOp posix_op = POSIX_OP_TRUNCATE;
-    bool is_write = false;
     bool is_lstat = false;
     bool readdir_with_types = false;
     bool readdir_with_stat = false;
@@ -293,6 +300,12 @@ struct ShardedBatchJob {
 
     explicit ShardedBatchJob(Napi::Env e)
         : env(e), deferred(Napi::Promise::Deferred::New(e)) {}
+
+    inline void AddRingMetrics(uint64_t sqes, uint64_t submits, uint64_t cqes) noexcept {
+        total_sqes.fetch_add(sqes, std::memory_order_relaxed);
+        total_submits.fetch_add(submits, std::memory_order_relaxed);
+        total_cqes.fetch_add(cqes, std::memory_order_relaxed);
+    }
 
     ~ShardedBatchJob() {
         write_staging.Free();

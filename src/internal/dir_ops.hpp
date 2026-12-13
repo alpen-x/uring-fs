@@ -104,84 +104,43 @@ static inline void BatchStatDirEntriesOnRing(
     }
 
     struct statx slot_stx[SHARD_MAX_CHAINS]{};
-    size_t slot_entry[SHARD_MAX_CHAINS]{};
-    uint32_t free_slots[SHARD_MAX_CHAINS];
-    uint32_t free_top = SHARD_MAX_CHAINS;
-    for (uint32_t s = 0; s < SHARD_MAX_CHAINS; ++s) {
-        free_slots[s] = SHARD_MAX_CHAINS - 1U - s;
-    }
-
     int flags = AT_SYMLINK_NOFOLLOW | AT_STATX_SYNC_AS_STAT;
     unsigned mask = STATX_BASIC_STATS | STATX_BTIME;
-    size_t cursor = 0;
-    size_t completed = 0;
-    size_t total = need_stat.size();
-    uint32_t in_flight = 0;
 
-    while (completed < total) {
-        while (cursor < total && free_top > 0 && io_uring_sq_space_left(&w.ring) >= 1) {
-            uint32_t slot = free_slots[--free_top];
-            size_t idx = need_stat[cursor++];
-            slot_entry[slot] = idx;
-            struct io_uring_sqe* sqe = io_uring_get_sqe(&w.ring);
+    RunRingItemBatch(
+        &w.ring,
+        need_stat.size(),
+        stop_flag,
+        sqes,
+        submits,
+        cqes,
+        [&](struct io_uring_sqe* sqe, uint32_t slot, size_t pos) {
+            size_t idx = need_stat[pos];
             io_uring_prep_statx(sqe, dfd, entries[idx].name.c_str(), flags, mask, &slot_stx[slot]);
-            io_uring_sqe_set_data64(sqe, slot);
-            (*sqes)++;
-            in_flight++;
-        }
-
-        unsigned wait_nr = (cursor >= total) ? in_flight : (in_flight >= 16U ? 16U : in_flight);
-        if (wait_nr == 0U) wait_nr = 1U;
-
-        int sret = -EINTR;
-        while ((sret = io_uring_submit_and_wait(&w.ring, wait_nr)) == -EINTR) {
-            if (stop_flag.load(std::memory_order_acquire)) break;
-        }
-        if (sret < 0) {
-            int fatal_err = (sret == -EINTR) ? ECANCELED : -sret;
-            while (cursor < total) {
-                size_t rem_idx = need_stat[cursor++];
-                if (job->readdir_with_stat) {
-                    PackStatErrorToDoubles(fatal_err, BATCH_SYS_LSTAT, &stat_packed[rem_idx * STAT_PACKED_STRIDE]);
-                }
-                completed++;
-            }
-            for (uint32_t k = 0; k < in_flight; ++k) {
-                completed++;
-            }
-            break;
-        }
-        (*submits)++;
-
-        struct io_uring_cqe* cqe = nullptr;
-        unsigned head = 0;
-        unsigned count = 0;
-        io_uring_for_each_cqe(&w.ring, head, cqe) {
-            count++;
-            (*cqes)++;
-            uint32_t slot = static_cast<uint32_t>(io_uring_cqe_get_data64(cqe));
-            size_t idx = slot_entry[slot];
-            if (cqe->res == 0) {
+        },
+        [&](uint32_t slot, size_t pos, int res) {
+            size_t idx = need_stat[pos];
+            if (res == 0) {
                 if (entries[idx].d_type == DT_UNKNOWN) {
                     entries[idx].d_type = ModeToDirentType(slot_stx[slot].stx_mode);
                 }
                 if (job->readdir_with_stat) {
                     PackStatxToDoubles(slot_stx[slot], &stat_packed[idx * STAT_PACKED_STRIDE]);
                 }
-            } else if (-cqe->res == EAGAIN || -cqe->res == EINTR || -cqe->res == ENOSYS) {
+            } else if (IsRetryableRingErrno(-res)) {
                 double* dst = job->readdir_with_stat ? &stat_packed[idx * STAT_PACKED_STRIDE] : nullptr;
                 FinishDirEntryStatFallback(dfd, entries[idx], dst, job->readdir_with_stat);
             } else if (job->readdir_with_stat) {
-                PackStatErrorToDoubles(-cqe->res, BATCH_SYS_LSTAT, &stat_packed[idx * STAT_PACKED_STRIDE]);
+                PackStatErrorToDoubles(-res, BATCH_SYS_LSTAT, &stat_packed[idx * STAT_PACKED_STRIDE]);
             }
-            free_slots[free_top++] = slot;
-            completed++;
+        },
+        [&](size_t pos, int fatal_err) {
+            size_t rem_idx = need_stat[pos];
+            if (job->readdir_with_stat) {
+                PackStatErrorToDoubles(fatal_err, BATCH_SYS_LSTAT, &stat_packed[rem_idx * STAT_PACKED_STRIDE]);
+            }
         }
-        if (count > 0) {
-            io_uring_cq_advance(&w.ring, count);
-            in_flight = (count >= in_flight) ? 0U : (in_flight - count);
-        }
-    }
+    );
 }
 
 static inline void RunShardReaddir(
@@ -238,8 +197,8 @@ static inline void RunShardReaddir(
         }
     }
 
-    std::vector<ReaddirRawEntry>& my_entries = st.shard_entries[shard_id];
-    std::vector<double>& my_stats = st.shard_stats[shard_id];
+    std::vector<ReaddirRawEntry>& my_entries = st.shards[shard_id].entries;
+    std::vector<double>& my_stats = st.shards[shard_id].stats;
     std::vector<std::string> discovered;
     std::string cur_rel;
 
@@ -310,22 +269,22 @@ static inline void RunShardReaddir(
         size_t total_entries = 0;
         size_t total_stats = 0;
         for (uint32_t s = 0; s < SHARD_COUNT; ++s) {
-            total_entries += st.shard_entries[s].size();
-            total_stats += st.shard_stats[s].size();
+            total_entries += st.shards[s].entries.size();
+            total_stats += st.shards[s].stats.size();
         }
         job->dir_entries.reserve(total_entries);
         if (job->readdir_with_stat) {
             job->stat_packed.reserve(total_stats);
         }
         for (uint32_t s = 0; s < SHARD_COUNT; ++s) {
-            for (auto& ent : st.shard_entries[s]) {
+            for (auto& ent : st.shards[s].entries) {
                 job->dir_entries.push_back(std::move(ent));
             }
-            if (job->readdir_with_stat && !st.shard_stats[s].empty()) {
+            if (job->readdir_with_stat && !st.shards[s].stats.empty()) {
                 job->stat_packed.insert(
                     job->stat_packed.end(),
-                    st.shard_stats[s].begin(),
-                    st.shard_stats[s].end()
+                    st.shards[s].stats.begin(),
+                    st.shards[s].stats.end()
                 );
             }
         }

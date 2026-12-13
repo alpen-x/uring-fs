@@ -36,8 +36,7 @@ static inline void RunShardRead(uint32_t shard_id, ShardWorker& w, ShardedBatchJ
         free_slots[s] = max_chains - 1U - s;
     }
 
-    std::vector<size_t> deferred_fallbacks;
-    deferred_fallbacks.reserve(8);
+    InplaceVector<size_t, SHARD_MAX_CHAINS> deferred_fallbacks;
 
     size_t cursor = 0;
     size_t completed = 0;
@@ -60,14 +59,13 @@ static inline void RunShardRead(uint32_t shard_id, ShardWorker& w, ShardedBatchJ
             st.err_sys = BATCH_SYS_OPEN;
             st.io_bytes = 0;
             st.active = true;
+            st.opened_ok = false;
 
             struct io_uring_sqe* s1 = io_uring_get_sqe(&w.ring);
-            if (job->use_openat2) {
-                PopulateOpenHow(&st.how, O_RDONLY, 0, job->resolve_flags, true);
-                io_uring_prep_openat2_direct(s1, job->dir_fd, item.path.c_str(), &st.how, slot);
-            } else {
-                io_uring_prep_openat_direct(s1, AT_FDCWD, item.path.c_str(), O_RDONLY, 0, slot);
-            }
+            PrepOpenDirectSqe(
+                s1, job->use_openat2, job->dir_fd, item.path.c_str(),
+                O_RDONLY, 0, job->resolve_flags, &st.how, slot
+            );
             s1->flags |= IOSQE_IO_LINK;
             io_uring_sqe_set_data64(s1, slot);
 
@@ -126,7 +124,9 @@ static inline void RunShardRead(uint32_t shard_id, ShardWorker& w, ShardedBatchJ
             int cur_stage = st.stage++;
 
             if (cur_stage == 0) {
-                if (res < 0 && st.err == 0) {
+                if (res >= 0) {
+                    st.opened_ok = true;
+                } else if (st.err == 0) {
                     st.err = -res;
                     st.err_sys = BATCH_SYS_OPEN;
                 }
@@ -142,8 +142,8 @@ static inline void RunShardRead(uint32_t shard_id, ShardWorker& w, ShardedBatchJ
             } else {
                 BatchFileItem& item = job->items[st.item_idx];
                 const char* slot_buf = w.scratch + static_cast<size_t>(slot) * opt_size;
-                if (st.err == EAGAIN || st.err == EINTR || (st.err == 0 && st.io_bytes == opt_size)) {
-                    deferred_fallbacks.push_back(st.item_idx);
+                if (IsRetryableRingErrno(st.err) || (st.err == 0 && st.io_bytes == opt_size)) {
+                    (void)deferred_fallbacks.push_back(st.item_idx);
                 } else if (st.err != 0) {
                     item.saved_errno = st.err;
                     item.syscall_id = st.err_sys;
@@ -182,9 +182,7 @@ static inline void RunShardRead(uint32_t shard_id, ShardWorker& w, ShardedBatchJ
     }
 
     job->slabs[shard_id] = std::move(local_slab);
-    job->total_sqes.fetch_add(sqes, std::memory_order_relaxed);
-    job->total_submits.fetch_add(submits, std::memory_order_relaxed);
-    job->total_cqes.fetch_add(cqes, std::memory_order_relaxed);
+    job->AddRingMetrics(sqes, submits, cqes);
 }
 
 static inline void RunShardWriteCore(
@@ -229,8 +227,7 @@ static inline void RunShardWriteCore(
         size_t already_written;
         bool already_opened;
     };
-    std::vector<WriteFallbackTask> deferred_fallbacks;
-    deferred_fallbacks.reserve(8);
+    InplaceVector<WriteFallbackTask, SHARD_MAX_CHAINS> deferred_fallbacks;
 
     size_t cursor = 0;
     size_t completed = 0;
@@ -242,7 +239,7 @@ static inline void RunShardWriteCore(
     int open_flags = raw_open_flags & ~O_CLOEXEC;
     bool is_append = (raw_open_flags & O_APPEND) != 0;
 
-    auto has_active_path = [&](const std::string& p) -> bool {
+    auto has_active_path = [&](std::string_view p) -> bool {
         if (!has_dup_paths) return false;
         for (uint32_t k = 0; k < SHARD_MAX_CHAINS; ++k) {
             if (slots[k].active && job->items[slots[k].item_idx].path == p) {
@@ -276,14 +273,13 @@ static inline void RunShardWriteCore(
             st.err_sys = BATCH_SYS_OPEN;
             st.io_bytes = 0;
             st.active = true;
+            st.opened_ok = false;
 
             struct io_uring_sqe* s1 = io_uring_get_sqe(&w.ring);
-            if (job->use_openat2) {
-                PopulateOpenHow(&st.how, open_flags, job->mode, job->resolve_flags, true);
-                io_uring_prep_openat2_direct(s1, job->dir_fd, item.path.c_str(), &st.how, slot);
-            } else {
-                io_uring_prep_openat_direct(s1, AT_FDCWD, item.path.c_str(), open_flags, job->mode, slot);
-            }
+            PrepOpenDirectSqe(
+                s1, job->use_openat2, job->dir_fd, item.path.c_str(),
+                open_flags, job->mode, job->resolve_flags, &st.how, slot
+            );
             s1->flags |= IOSQE_IO_LINK;
             io_uring_sqe_set_data64(s1, slot);
 
@@ -356,7 +352,9 @@ static inline void RunShardWriteCore(
             int cur_stage = st.stage++;
 
             if (cur_stage == 0) {
-                if (res < 0 && st.err == 0) {
+                if (res >= 0) {
+                    st.opened_ok = true;
+                } else if (st.err == 0) {
                     st.err = -res;
                     st.err_sys = BATCH_SYS_OPEN;
                 }
@@ -376,12 +374,12 @@ static inline void RunShardWriteCore(
                 }
             } else {
                 BatchFileItem& item = job->items[st.item_idx];
-                if (st.err == EAGAIN || st.err == EINTR || (st.err == 0 && st.io_bytes < item.write_len)) {
-                    bool already_opened = (st.err_sys != BATCH_SYS_OPEN);
+                if (IsRetryableRingErrno(st.err) || (st.err == 0 && st.io_bytes < item.write_len)) {
+                    bool already_opened = st.opened_ok;
                     size_t already_written = (st.err == 0 || st.err_sys == BATCH_SYS_FSYNC || st.err_sys == BATCH_SYS_WRITE)
                         ? st.io_bytes
                         : 0;
-                    deferred_fallbacks.push_back({st.item_idx, already_written, already_opened});
+                    (void)deferred_fallbacks.push_back({st.item_idx, already_written, already_opened});
                 } else if (st.err != 0) {
                     item.saved_errno = st.err;
                     item.syscall_id = st.err_sys;
@@ -405,9 +403,7 @@ static inline void RunShardWriteCore(
     }
 
     (void)shard_id;
-    job->total_sqes.fetch_add(sqes, std::memory_order_relaxed);
-    job->total_submits.fetch_add(submits, std::memory_order_relaxed);
-    job->total_cqes.fetch_add(cqes, std::memory_order_relaxed);
+    job->AddRingMetrics(sqes, submits, cqes);
 }
 
 static inline void RunShardWrite(uint32_t shard_id, ShardWorker& w, ShardedBatchJob* job, const std::atomic<bool>& stop_flag) {

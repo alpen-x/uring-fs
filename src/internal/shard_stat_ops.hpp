@@ -118,6 +118,7 @@ static inline void RunShardStatxOpenat2(
             if (count > 0) io_uring_cq_advance(&w.ring, count);
         }
 
+        bool stat_pending[SHARD_MAX_CHAINS]{};
         size_t stat_sqes = 0;
         for (size_t k = 0; k < wave; ++k) {
             if (opened_fds[k] < 0) continue;
@@ -140,6 +141,7 @@ static inline void RunShardStatxOpenat2(
             io_uring_sqe_set_data64(s2, (static_cast<uint64_t>(k) << 1ULL) | 1ULL);
             sqes += 2;
             stat_sqes += 2;
+            stat_pending[k] = true;
         }
 
         size_t stat_reaped = 0;
@@ -157,7 +159,7 @@ static inline void RunShardStatxOpenat2(
                         opened_fds[k] = -1;
                     }
                     double* dst = &job->stat_packed[my_indices[base + k] * STAT_PACKED_STRIDE];
-                    if (!open_failed_sync[k] && dst[0] == 0.0) {
+                    if (stat_pending[k]) {
                         PackStatErrorToDoubles(fatal_err, BATCH_SYS_FSTAT, dst);
                     }
                 }
@@ -174,10 +176,11 @@ static inline void RunShardStatxOpenat2(
                 uint64_t tag = io_uring_cqe_get_data64(cqe);
                 size_t k = static_cast<size_t>(tag >> 1ULL);
                 if ((tag & 1ULL) == 0ULL) {
+                    stat_pending[k] = false;
                     double* dst = &job->stat_packed[my_indices[base + k] * STAT_PACKED_STRIDE];
                     if (cqe->res == 0) {
                         PackStatxToDoubles(slot_stx[k], dst);
-                    } else if (-cqe->res == EAGAIN || -cqe->res == EINTR || -cqe->res == ENOSYS) {
+                    } else if (IsRetryableRingErrno(-cqe->res)) {
                         FinishStatxFallback(job, job->items[my_indices[base + k]], dst);
                     } else {
                         PackStatErrorToDoubles(-cqe->res, job->is_lstat ? BATCH_SYS_LSTAT : BATCH_SYS_STAT, dst);
@@ -190,13 +193,11 @@ static inline void RunShardStatxOpenat2(
         }
     }
 
-    job->total_sqes.fetch_add(sqes, std::memory_order_relaxed);
-    job->total_submits.fetch_add(submits, std::memory_order_relaxed);
-    job->total_cqes.fetch_add(cqes, std::memory_order_relaxed);
+    job->AddRingMetrics(sqes, submits, cqes);
 }
 
-static inline bool IsSimpleDirectChild(const std::string& p) {
-    return !p.empty() && p != "." && p != ".." && p.find('/') == std::string::npos;
+[[nodiscard]] static inline bool IsSimpleDirectChild(std::string_view p) noexcept {
+    return !p.empty() && p != "." && p != ".." && p.find('/') == std::string_view::npos;
 }
 
 static inline void RunShardStatx(
@@ -243,87 +244,43 @@ static inline void RunShardStatx(
     }
 
     struct statx slot_stx[SHARD_MAX_CHAINS]{};
-    size_t slot_item[SHARD_MAX_CHAINS]{};
-    uint32_t free_slots[SHARD_MAX_CHAINS];
-    uint32_t free_top = SHARD_MAX_CHAINS;
-    for (uint32_t s = 0; s < SHARD_MAX_CHAINS; ++s) {
-        free_slots[s] = SHARD_MAX_CHAINS - 1U - s;
-    }
-
     int flags = AT_STATX_SYNC_AS_STAT | (job->is_lstat ? AT_SYMLINK_NOFOLLOW : 0);
     unsigned mask = STATX_BASIC_STATS | STATX_BTIME;
     BatchSyscallId sys_id = job->is_lstat ? BATCH_SYS_LSTAT : BATCH_SYS_STAT;
 
-    size_t cursor = 0;
-    size_t completed = 0;
-    size_t total = my_indices.size();
     uint64_t sqes = 0;
     uint64_t submits = 0;
     uint64_t cqes = 0;
-    uint32_t in_flight = 0;
 
-    while (completed < total) {
-        while (cursor < total && free_top > 0 && io_uring_sq_space_left(&w.ring) >= 1) {
-            uint32_t slot = free_slots[--free_top];
-            size_t item_idx = my_indices[cursor++];
-            slot_item[slot] = item_idx;
-
-            struct io_uring_sqe* sqe = io_uring_get_sqe(&w.ring);
+    RunRingItemBatch(
+        &w.ring,
+        my_indices.size(),
+        stop_flag,
+        &sqes,
+        &submits,
+        &cqes,
+        [&](struct io_uring_sqe* sqe, uint32_t slot, size_t pos) {
+            size_t item_idx = my_indices[pos];
             io_uring_prep_statx(sqe, stat_dfd, job->items[item_idx].path.c_str(), flags, mask, &slot_stx[slot]);
-            io_uring_sqe_set_data64(sqe, slot);
-            sqes++;
-            in_flight++;
-        }
-
-        unsigned wait_nr = (cursor >= total) ? in_flight : (in_flight >= 16U ? 16U : in_flight);
-        if (wait_nr == 0U) wait_nr = 1U;
-
-        int sret = -EINTR;
-        while ((sret = io_uring_submit_and_wait(&w.ring, wait_nr)) == -EINTR) {
-            if (stop_flag.load(std::memory_order_acquire)) break;
-        }
-        if (sret < 0) {
-            int fatal_err = (sret == -EINTR) ? ECANCELED : -sret;
-            while (cursor < total) {
-                size_t rem_idx = my_indices[cursor++];
-                PackStatErrorToDoubles(fatal_err, sys_id, &job->stat_packed[rem_idx * STAT_PACKED_STRIDE]);
-                completed++;
-            }
-            for (uint32_t k = 0; k < in_flight; ++k) {
-                completed++;
-            }
-            break;
-        }
-        submits++;
-
-        struct io_uring_cqe* cqe = nullptr;
-        unsigned head = 0;
-        unsigned count = 0;
-        io_uring_for_each_cqe(&w.ring, head, cqe) {
-            count++;
-            cqes++;
-            uint32_t slot = static_cast<uint32_t>(io_uring_cqe_get_data64(cqe));
-            size_t item_idx = slot_item[slot];
+        },
+        [&](uint32_t slot, size_t pos, int res) {
+            size_t item_idx = my_indices[pos];
             double* dst = &job->stat_packed[item_idx * STAT_PACKED_STRIDE];
-            if (cqe->res == 0) {
+            if (res == 0) {
                 PackStatxToDoubles(slot_stx[slot], dst);
-            } else if (-cqe->res == EAGAIN || -cqe->res == EINTR || -cqe->res == ENOSYS) {
+            } else if (IsRetryableRingErrno(-res)) {
                 FinishStatxFallback(job, job->items[item_idx], dst);
             } else {
-                PackStatErrorToDoubles(-cqe->res, sys_id, dst);
+                PackStatErrorToDoubles(-res, sys_id, dst);
             }
-            free_slots[free_top++] = slot;
-            completed++;
+        },
+        [&](size_t pos, int fatal_err) {
+            size_t rem_idx = my_indices[pos];
+            PackStatErrorToDoubles(fatal_err, sys_id, &job->stat_packed[rem_idx * STAT_PACKED_STRIDE]);
         }
-        if (count > 0) {
-            io_uring_cq_advance(&w.ring, count);
-            in_flight = (count >= in_flight) ? 0U : (in_flight - count);
-        }
-    }
+    );
 
-    job->total_sqes.fetch_add(sqes, std::memory_order_relaxed);
-    job->total_submits.fetch_add(submits, std::memory_order_relaxed);
-    job->total_cqes.fetch_add(cqes, std::memory_order_relaxed);
+    job->AddRingMetrics(sqes, submits, cqes);
 }
 
 #endif // URING_FS_INTERNAL_SHARD_STAT_OPS_HPP

@@ -57,72 +57,33 @@ static inline int UnlinkFilesBatchOnRing(
         return 0;
     }
 
-    size_t slot_item[SHARD_MAX_CHAINS]{};
-    uint32_t free_slots[SHARD_MAX_CHAINS];
-    uint32_t free_top = SHARD_MAX_CHAINS;
-    for (uint32_t s = 0; s < SHARD_MAX_CHAINS; ++s) {
-        free_slots[s] = SHARD_MAX_CHAINS - 1U - s;
-    }
-
-    size_t cursor = 0;
-    size_t completed = 0;
-    size_t total = names.size();
-    uint32_t in_flight = 0;
     int first_err = 0;
-
-    while (completed < total) {
-        while (cursor < total && free_top > 0 && io_uring_sq_space_left(&w.ring) >= 1) {
-            uint32_t slot = free_slots[--free_top];
-            size_t idx = cursor++;
-            slot_item[slot] = idx;
-            struct io_uring_sqe* sqe = io_uring_get_sqe(&w.ring);
+    RunRingItemBatch(
+        &w.ring,
+        names.size(),
+        stop_flag,
+        sqes,
+        submits,
+        cqes,
+        [&](struct io_uring_sqe* sqe, uint32_t /*slot*/, size_t idx) {
             io_uring_prep_unlinkat(sqe, dfd, names[idx].c_str(), 0);
-            io_uring_sqe_set_data64(sqe, slot);
-            (*sqes)++;
-            in_flight++;
-        }
-
-        unsigned wait_nr = (cursor >= total) ? in_flight : (in_flight >= 16U ? 16U : in_flight);
-        if (wait_nr == 0U) wait_nr = 1U;
-
-        int sret = -EINTR;
-        while ((sret = io_uring_submit_and_wait(&w.ring, wait_nr)) == -EINTR) {
-            if (stop_flag.load(std::memory_order_acquire)) break;
-        }
-        if (sret < 0) {
-            int fatal_err = (sret == -EINTR) ? ECANCELED : -sret;
-            if (first_err == 0) first_err = fatal_err;
-            break;
-        }
-        (*submits)++;
-
-        struct io_uring_cqe* cqe = nullptr;
-        unsigned head = 0;
-        unsigned count = 0;
-        io_uring_for_each_cqe(&w.ring, head, cqe) {
-            count++;
-            (*cqes)++;
-            uint32_t slot = static_cast<uint32_t>(io_uring_cqe_get_data64(cqe));
-            size_t idx = slot_item[slot];
-            if (cqe->res < 0) {
-                int err = -cqe->res;
-                if (err == EAGAIN || err == EINTR || err == ENOSYS) {
-                    err = fallback_one(names[idx]);
-                } else if (err == ENOENT && force) {
-                    err = 0;
-                }
-                if (err != 0 && first_err == 0) {
-                    first_err = err;
-                }
+        },
+        [&](uint32_t /*slot*/, size_t idx, int res) {
+            if (res >= 0) return;
+            int err = -res;
+            if (IsRetryableRingErrno(err)) {
+                err = fallback_one(names[idx]);
+            } else if (err == ENOENT && force) {
+                err = 0;
             }
-            free_slots[free_top++] = slot;
-            completed++;
+            if (err != 0 && first_err == 0) {
+                first_err = err;
+            }
+        },
+        [&](size_t /*idx*/, int fatal_err) {
+            if (first_err == 0) first_err = fatal_err;
         }
-        if (count > 0) {
-            io_uring_cq_advance(&w.ring, count);
-            in_flight = (count >= in_flight) ? 0U : (in_flight - count);
-        }
-    }
+    );
     return first_err;
 }
 

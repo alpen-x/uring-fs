@@ -3,7 +3,7 @@
 
 #include "posix_offload.hpp"
 
-static inline uint32_t Fnv1aShard(const std::string& path) {
+[[nodiscard]] static inline uint32_t Fnv1aShard(std::string_view path) noexcept {
     uint32_t h = 2166136261U;
     for (char c : path) {
         h ^= static_cast<uint32_t>(static_cast<unsigned char>(c));

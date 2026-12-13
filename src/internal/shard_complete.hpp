@@ -138,7 +138,6 @@ static inline void ResolveShardReaddirJob(ShardedBatchJob* job) {
 
     Napi::Value names_val = job->env.Null();
     Napi::Value names_packed_val = job->env.Null();
-    Napi::Value parent_rels_val = job->env.Null();
     Napi::Value parent_rels_packed_val = job->env.Null();
 
     if (m == 0) {
@@ -271,7 +270,7 @@ static inline void ResolveShardReaddirJob(ShardedBatchJob* job) {
     }
     out.Set("names", names_val);
     out.Set("namesPacked", names_packed_val);
-    out.Set("parentRels", parent_rels_val);
+    out.Set("parentRels", job->env.Null());
     out.Set("parentRelsPacked", parent_rels_packed_val);
     out.Set("dtypes", dtypes_val);
     out.Set("stats", stats_val);

@@ -179,7 +179,7 @@ static void ProcessCompletions(RingContext* ctx) {
                 IORequest* req = reinterpret_cast<IORequest*>(static_cast<uintptr_t>(raw_data));
                 int res = item.res;
 #ifdef URING_FS_ENABLE_FAULT_INJECTION
-                if (__builtin_expect(ctx->fault_injection.active, 0)) {
+                if (URING_UNLIKELY(ctx->fault_injection.active)) {
                     if (ctx->fault_injection.next_cqe1_errno != 0 &&
                         req->is_linked_chain &&
                         req->linked_stage_index == 1) {

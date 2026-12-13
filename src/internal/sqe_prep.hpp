@@ -16,16 +16,12 @@ static void PrepSqeBody(struct io_uring_sqe* sqe, IORequest* req, RequestStage s
                 io_uring_prep_openat(sqe, AT_FDCWD, req->path.c_str(), req->open_flags | O_CLOEXEC, req->mode);
             }
             break;
-        case STAGE_OPEN_DIRECT: {
-            if (req->use_openat2) {
-                PopulateOpenHow(&req->open_how_buf, req->open_flags, req->mode, req->resolve_flags, true);
-                io_uring_prep_openat2_direct(sqe, req->dir_fd, req->path.c_str(), &req->open_how_buf, static_cast<unsigned>(req->direct_slot));
-            } else {
-                int open_flags = req->open_flags & ~O_CLOEXEC;
-                io_uring_prep_openat_direct(sqe, AT_FDCWD, req->path.c_str(), open_flags, req->mode, static_cast<unsigned>(req->direct_slot));
-            }
+        case STAGE_OPEN_DIRECT:
+            PrepOpenDirectSqe(
+                sqe, req->use_openat2, req->dir_fd, req->path.c_str(),
+                req->open_flags, req->mode, req->resolve_flags, &req->open_how_buf, static_cast<unsigned>(req->direct_slot)
+            );
             break;
-        }
         case STAGE_OPEN_DEST: {
             int dflags = O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC;
             if (req->copy_flags & 1) { // COPYFILE_EXCL (UV_FS_COPYFILE_EXCL = 1)

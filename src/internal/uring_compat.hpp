@@ -23,6 +23,8 @@
 #include <sys/syscall.h>
 #include <sys/socket.h>
 #include <sys/sysmacros.h>
+#include <string_view>
+#include "compat_std.hpp"
 #include <sys/uio.h>
 #include <linux/falloc.h>
 #if defined(__has_include)
@@ -146,17 +148,17 @@ inline void PopulateOpenHow(struct open_how* how, int open_flags, mode_t mode, u
 #define IORING_SQ_TASKRUN (1U << 2)
 #endif
 
-#define DEFAULT_QUEUE_DEPTH 1024
-#define MID_QUEUE_DEPTH 512
-#define FALLBACK_QUEUE_DEPTH 128
-#define MAX_SPLICE_CHUNK (1024 * 1024)
-#define MAX_IO_CHUNK 0x7ffff000ULL
-#define DEFAULT_OPTIMISTIC_READ_SIZE (64 * 1024)
-#define DIRECT_FD_TABLE_SIZE 1024
-static constexpr size_t MAX_HANDLE_DIRECT_SLOTS = 512;
-#define MAX_POOLED_BUFFERS 512
-#define MAX_POOLED_BYTES (32 * 1024 * 1024)
-#define OPTIMISTIC_COPY_THRESHOLD (64 * 1024)
+static constexpr uint32_t DEFAULT_QUEUE_DEPTH = 1024U;
+static constexpr uint32_t MID_QUEUE_DEPTH = 512U;
+static constexpr uint32_t FALLBACK_QUEUE_DEPTH = 128U;
+static constexpr size_t MAX_SPLICE_CHUNK = 1024ULL * 1024ULL;
+static constexpr uint64_t MAX_IO_CHUNK = 0x7ffff000ULL;
+static constexpr size_t DEFAULT_OPTIMISTIC_READ_SIZE = 64ULL * 1024ULL;
+static constexpr int DIRECT_FD_TABLE_SIZE = 1024;
+static constexpr size_t MAX_HANDLE_DIRECT_SLOTS = 512ULL;
+static constexpr size_t MAX_POOLED_BUFFERS = 512ULL;
+static constexpr size_t MAX_POOLED_BYTES = 32ULL * 1024ULL * 1024ULL;
+static constexpr size_t OPTIMISTIC_COPY_THRESHOLD = 64ULL * 1024ULL;
 
 static constexpr uint8_t ALLOWED_URING_FS_OPCODES[] = {
     IORING_OP_NOP,
@@ -259,7 +261,10 @@ inline int ApplyRingRestrictions(struct io_uring* r, uint32_t* out_allowed_count
     };
 
     auto try_register = [r](const uint8_t* sqe_ops, uint32_t sqe_count, const uint8_t* reg_ops, size_t reg_count) -> int {
-        std::vector<struct io_uring_restriction> res(sqe_count + reg_count + 1);
+        InplaceVector<struct io_uring_restriction, 64> res;
+        size_t total_res = static_cast<size_t>(sqe_count) + reg_count + 1U;
+        if (total_res > res.capacity()) return -EINVAL;
+        res.resize(total_res);
         std::memset(res.data(), 0, res.size() * sizeof(struct io_uring_restriction));
         size_t idx = 0;
         for (uint32_t i = 0; i < sqe_count; ++i) {
@@ -369,8 +374,8 @@ inline Napi::Object CreateErrnoError(
     Napi::Env env,
     int pos_errno,
     const char* syscall,
-    const std::string& path,
-    const std::string& dest_path = ""
+    std::string_view path,
+    std::string_view dest_path = {}
 ) {
     int uv_err = -pos_errno;
     const char* code = uv_err_name(uv_err);
@@ -378,10 +383,14 @@ inline Napi::Object CreateErrnoError(
 
     std::string fullMsg = std::string(code) + ": " + msg + ", " + syscall;
     if (!path.empty()) {
-        fullMsg += " '" + path + "'";
+        fullMsg.append(" '");
+        fullMsg.append(path);
+        fullMsg.push_back('\'');
     }
     if (!dest_path.empty()) {
-        fullMsg += " -> '" + dest_path + "'";
+        fullMsg.append(" -> '");
+        fullMsg.append(dest_path);
+        fullMsg.push_back('\'');
     }
 
     Napi::Error err = Napi::Error::New(env, fullMsg);
@@ -390,10 +399,10 @@ inline Napi::Object CreateErrnoError(
     obj.Set("code", Napi::String::New(env, code));
     obj.Set("syscall", Napi::String::New(env, syscall));
     if (!path.empty()) {
-        obj.Set("path", Napi::String::New(env, path));
+        obj.Set("path", Napi::String::New(env, path.data(), path.size()));
     }
     if (!dest_path.empty()) {
-        obj.Set("dest", Napi::String::New(env, dest_path));
+        obj.Set("dest", Napi::String::New(env, dest_path.data(), dest_path.size()));
     }
     return obj;
 }
@@ -443,6 +452,30 @@ inline bool CheckAccessPermissions(const struct statx& stx, int mode, uid_t ring
     return (granted & needed) == needed;
 }
 
+[[nodiscard]] static inline double TimespecToMs(int64_t sec, int64_t nsec) noexcept {
+    return static_cast<double>(sec) * 1000.0 + static_cast<double>(nsec) / 1e6;
+}
+
+static inline void PrepOpenDirectSqe(
+    struct io_uring_sqe* sqe,
+    bool use_openat2,
+    int dir_fd,
+    const char* path,
+    int open_flags,
+    mode_t mode,
+    uint64_t resolve_flags,
+    struct open_how* how,
+    unsigned file_index
+) noexcept {
+    int direct_flags = open_flags & ~O_CLOEXEC;
+    if (use_openat2) {
+        PopulateOpenHow(how, direct_flags, mode, resolve_flags, true);
+        io_uring_prep_openat2_direct(sqe, dir_fd, path, how, file_index);
+    } else {
+        io_uring_prep_openat_direct(sqe, AT_FDCWD, path, direct_flags, mode, file_index);
+    }
+}
+
 inline Napi::Object BuildStatObject(Napi::Env env, const struct statx& stx) {
     Napi::Object obj = Napi::Object::New(env);
     obj.Set("dev", Napi::Number::New(env, static_cast<double>(makedev(stx.stx_dev_major, stx.stx_dev_minor))));
@@ -456,11 +489,11 @@ inline Napi::Object BuildStatObject(Napi::Env env, const struct statx& stx) {
     obj.Set("blksize", Napi::Number::New(env, stx.stx_blksize));
     obj.Set("blocks", Napi::Number::New(env, static_cast<double>(stx.stx_blocks)));
 
-    double atimeMs = static_cast<double>(stx.stx_atime.tv_sec) * 1000.0 + static_cast<double>(stx.stx_atime.tv_nsec) / 1e6;
-    double mtimeMs = static_cast<double>(stx.stx_mtime.tv_sec) * 1000.0 + static_cast<double>(stx.stx_mtime.tv_nsec) / 1e6;
-    double ctimeMs = static_cast<double>(stx.stx_ctime.tv_sec) * 1000.0 + static_cast<double>(stx.stx_ctime.tv_nsec) / 1e6;
+    double atimeMs = TimespecToMs(stx.stx_atime.tv_sec, stx.stx_atime.tv_nsec);
+    double mtimeMs = TimespecToMs(stx.stx_mtime.tv_sec, stx.stx_mtime.tv_nsec);
+    double ctimeMs = TimespecToMs(stx.stx_ctime.tv_sec, stx.stx_ctime.tv_nsec);
     double btimeMs = (stx.stx_mask & STATX_BTIME)
-        ? (static_cast<double>(stx.stx_btime.tv_sec) * 1000.0 + static_cast<double>(stx.stx_btime.tv_nsec) / 1e6)
+        ? TimespecToMs(stx.stx_btime.tv_sec, stx.stx_btime.tv_nsec)
         : ctimeMs;
 
     obj.Set("atimeMs", Napi::Number::New(env, atimeMs));

@@ -3,7 +3,7 @@
 
 #include "napi_ops_batch.hpp"
 
-static inline bool ParseNonNullPathArg(Napi::Env env, Napi::Value val, const char* name, std::string* out) {
+[[nodiscard]] static inline bool ParseNonNullPathArg(Napi::Env env, Napi::Value val, const char* name, std::string* out) {
     if (!val.IsString()) {
         Napi::TypeError::New(env, std::string("The '") + name + "' argument must be a string").ThrowAsJavaScriptException();
         return false;
@@ -17,12 +17,16 @@ static inline bool ParseNonNullPathArg(Napi::Env env, Napi::Value val, const cha
     return true;
 }
 
-static inline ShardedBatchJob* CreatePosixJob(Napi::Env env, PosixOffloadOp op, const char* syscall_name) {
+[[nodiscard]] static inline std::unique_ptr<ShardedBatchJob> CreatePosixJob(
+    Napi::Env env,
+    PosixOffloadOp op,
+    const char* syscall_name
+) {
     RingContext* ctx = GetContext(env);
     if (!EnsureCredentialsSafe(ctx) || !ctx->shard_pool || !ctx->shard_pool->IsReady()) {
         return nullptr;
     }
-    ShardedBatchJob* job = new ShardedBatchJob(env);
+    auto job = std::make_unique<ShardedBatchJob>(env);
     job->kind = BATCH_JOB_POSIX;
     job->posix_op = op;
     job->posix_syscall_name = syscall_name;
@@ -36,7 +40,7 @@ static inline Napi::Value RejectPosixUnavailable(Napi::Env env, const char* sysc
     return deferred.Promise();
 }
 
-static inline Napi::Value DispatchPosixJob(Napi::Env env, ShardedBatchJob* job, uint32_t shard_id) {
+static inline Napi::Value DispatchPosixJob(Napi::Env env, std::unique_ptr<ShardedBatchJob> job, uint32_t shard_id) {
     RingContext* ctx = GetContext(env);
     ctx->active_requests += 1;
     ctx->stats.total_requests += 1;
@@ -44,7 +48,7 @@ static inline Napi::Value DispatchPosixJob(Napi::Env env, ShardedBatchJob* job, 
         ctx->stats.peak_in_flight = ctx->active_requests;
     }
     Napi::Promise promise = job->deferred.Promise();
-    ctx->shard_pool->SubmitSingleShard(job, shard_id);
+    ctx->shard_pool->SubmitSingleShard(job.release(), shard_id);
     return promise;
 }
 
@@ -53,12 +57,12 @@ Napi::Value TruncateUring(const Napi::CallbackInfo& info) {
     std::string p;
     if (info.Length() < 1 || !ParseNonNullPathArg(env, info[0], "path", &p)) return env.Null();
     int64_t len = (info.Length() >= 2 && info[1].IsNumber()) ? info[1].As<Napi::Number>().Int64Value() : 0;
-    ShardedBatchJob* job = CreatePosixJob(env, POSIX_OP_TRUNCATE, "truncate");
+    auto job = CreatePosixJob(env, POSIX_OP_TRUNCATE, "truncate");
     if (!job) return RejectPosixUnavailable(env, "truncate", p);
     job->dir_path = std::move(p);
     job->posix_len = len > 0 ? len : 0;
     uint32_t shard = Fnv1aShard(job->dir_path);
-    return DispatchPosixJob(env, job, shard);
+    return DispatchPosixJob(env, std::move(job), shard);
 }
 
 Napi::Value FhTruncateUring(const Napi::CallbackInfo& info) {
@@ -69,35 +73,35 @@ Napi::Value FhTruncateUring(const Napi::CallbackInfo& info) {
     }
     int32_t fd = info[0].As<Napi::Number>().Int32Value();
     int64_t len = (info.Length() >= 2 && info[1].IsNumber()) ? info[1].As<Napi::Number>().Int64Value() : 0;
-    ShardedBatchJob* job = CreatePosixJob(env, POSIX_OP_FTRUNCATE, "ftruncate");
+    auto job = CreatePosixJob(env, POSIX_OP_FTRUNCATE, "ftruncate");
     if (!job) return RejectPosixUnavailable(env, "ftruncate");
     job->posix_fd = fd;
     job->posix_len = len > 0 ? len : 0;
-    return DispatchPosixJob(env, job, static_cast<uint32_t>(fd >= 0 ? fd : 0) % SHARD_COUNT);
+    return DispatchPosixJob(env, std::move(job), static_cast<uint32_t>(fd >= 0 ? fd : 0) % SHARD_COUNT);
 }
 
 Napi::Value ReadlinkUring(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     std::string p;
     if (info.Length() < 1 || !ParseNonNullPathArg(env, info[0], "path", &p)) return env.Null();
-    ShardedBatchJob* job = CreatePosixJob(env, POSIX_OP_READLINK, "readlink");
+    auto job = CreatePosixJob(env, POSIX_OP_READLINK, "readlink");
     if (!job) return RejectPosixUnavailable(env, "readlink", p);
     job->dir_path = std::move(p);
     job->posix_return_buffer = (info.Length() >= 2 && info[1].IsBoolean()) && info[1].As<Napi::Boolean>().Value();
     uint32_t shard = Fnv1aShard(job->dir_path);
-    return DispatchPosixJob(env, job, shard);
+    return DispatchPosixJob(env, std::move(job), shard);
 }
 
 Napi::Value RealpathUring(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     std::string p;
     if (info.Length() < 1 || !ParseNonNullPathArg(env, info[0], "path", &p)) return env.Null();
-    ShardedBatchJob* job = CreatePosixJob(env, POSIX_OP_REALPATH, "realpath");
+    auto job = CreatePosixJob(env, POSIX_OP_REALPATH, "realpath");
     if (!job) return RejectPosixUnavailable(env, "realpath", p);
     job->dir_path = std::move(p);
     job->posix_return_buffer = (info.Length() >= 2 && info[1].IsBoolean()) && info[1].As<Napi::Boolean>().Value();
     uint32_t shard = Fnv1aShard(job->dir_path);
-    return DispatchPosixJob(env, job, shard);
+    return DispatchPosixJob(env, std::move(job), shard);
 }
 
 Napi::Value ChmodUring(const Napi::CallbackInfo& info) {
@@ -109,12 +113,12 @@ Napi::Value ChmodUring(const Napi::CallbackInfo& info) {
         }
         return env.Null();
     }
-    ShardedBatchJob* job = CreatePosixJob(env, POSIX_OP_CHMOD, "chmod");
+    auto job = CreatePosixJob(env, POSIX_OP_CHMOD, "chmod");
     if (!job) return RejectPosixUnavailable(env, "chmod", p);
     job->dir_path = std::move(p);
     job->mode = static_cast<mode_t>(info[1].As<Napi::Number>().Uint32Value());
     uint32_t shard = Fnv1aShard(job->dir_path);
-    return DispatchPosixJob(env, job, shard);
+    return DispatchPosixJob(env, std::move(job), shard);
 }
 
 Napi::Value FhChmodUring(const Napi::CallbackInfo& info) {
@@ -124,11 +128,11 @@ Napi::Value FhChmodUring(const Napi::CallbackInfo& info) {
         return env.Null();
     }
     int32_t fd = info[0].As<Napi::Number>().Int32Value();
-    ShardedBatchJob* job = CreatePosixJob(env, POSIX_OP_FCHMOD, "fchmod");
+    auto job = CreatePosixJob(env, POSIX_OP_FCHMOD, "fchmod");
     if (!job) return RejectPosixUnavailable(env, "fchmod");
     job->posix_fd = fd;
     job->mode = static_cast<mode_t>(info[1].As<Napi::Number>().Uint32Value());
-    return DispatchPosixJob(env, job, static_cast<uint32_t>(fd >= 0 ? fd : 0) % SHARD_COUNT);
+    return DispatchPosixJob(env, std::move(job), static_cast<uint32_t>(fd >= 0 ? fd : 0) % SHARD_COUNT);
 }
 
 static inline Napi::Value ChownPathCommon(const Napi::CallbackInfo& info, PosixOffloadOp op, const char* sys) {
@@ -140,13 +144,13 @@ static inline Napi::Value ChownPathCommon(const Napi::CallbackInfo& info, PosixO
         }
         return env.Null();
     }
-    ShardedBatchJob* job = CreatePosixJob(env, op, sys);
+    auto job = CreatePosixJob(env, op, sys);
     if (!job) return RejectPosixUnavailable(env, sys, p);
     job->dir_path = std::move(p);
     job->posix_uid = static_cast<uid_t>(info[1].As<Napi::Number>().Uint32Value());
     job->posix_gid = static_cast<gid_t>(info[2].As<Napi::Number>().Uint32Value());
     uint32_t shard = Fnv1aShard(job->dir_path);
-    return DispatchPosixJob(env, job, shard);
+    return DispatchPosixJob(env, std::move(job), shard);
 }
 
 Napi::Value ChownUring(const Napi::CallbackInfo& info) {
@@ -164,12 +168,12 @@ Napi::Value FhChownUring(const Napi::CallbackInfo& info) {
         return env.Null();
     }
     int32_t fd = info[0].As<Napi::Number>().Int32Value();
-    ShardedBatchJob* job = CreatePosixJob(env, POSIX_OP_FCHOWN, "fchown");
+    auto job = CreatePosixJob(env, POSIX_OP_FCHOWN, "fchown");
     if (!job) return RejectPosixUnavailable(env, "fchown");
     job->posix_fd = fd;
     job->posix_uid = static_cast<uid_t>(info[1].As<Napi::Number>().Uint32Value());
     job->posix_gid = static_cast<gid_t>(info[2].As<Napi::Number>().Uint32Value());
-    return DispatchPosixJob(env, job, static_cast<uint32_t>(fd >= 0 ? fd : 0) % SHARD_COUNT);
+    return DispatchPosixJob(env, std::move(job), static_cast<uint32_t>(fd >= 0 ? fd : 0) % SHARD_COUNT);
 }
 
 static inline Napi::Value UtimesPathCommon(const Napi::CallbackInfo& info, PosixOffloadOp op, const char* sys) {
@@ -181,13 +185,13 @@ static inline Napi::Value UtimesPathCommon(const Napi::CallbackInfo& info, Posix
         }
         return env.Null();
     }
-    ShardedBatchJob* job = CreatePosixJob(env, op, sys);
+    auto job = CreatePosixJob(env, op, sys);
     if (!job) return RejectPosixUnavailable(env, sys, p);
     job->dir_path = std::move(p);
     job->posix_atime_sec = info[1].As<Napi::Number>().DoubleValue();
     job->posix_mtime_sec = info[2].As<Napi::Number>().DoubleValue();
     uint32_t shard = Fnv1aShard(job->dir_path);
-    return DispatchPosixJob(env, job, shard);
+    return DispatchPosixJob(env, std::move(job), shard);
 }
 
 Napi::Value UtimesUring(const Napi::CallbackInfo& info) {
@@ -205,31 +209,31 @@ Napi::Value FhUtimesUring(const Napi::CallbackInfo& info) {
         return env.Null();
     }
     int32_t fd = info[0].As<Napi::Number>().Int32Value();
-    ShardedBatchJob* job = CreatePosixJob(env, POSIX_OP_FUTIMES, "futime");
+    auto job = CreatePosixJob(env, POSIX_OP_FUTIMES, "futime");
     if (!job) return RejectPosixUnavailable(env, "futime");
     job->posix_fd = fd;
     job->posix_atime_sec = info[1].As<Napi::Number>().DoubleValue();
     job->posix_mtime_sec = info[2].As<Napi::Number>().DoubleValue();
-    return DispatchPosixJob(env, job, static_cast<uint32_t>(fd >= 0 ? fd : 0) % SHARD_COUNT);
+    return DispatchPosixJob(env, std::move(job), static_cast<uint32_t>(fd >= 0 ? fd : 0) % SHARD_COUNT);
 }
 
 Napi::Value MkdtempUring(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     std::string p;
     if (info.Length() < 1 || !ParseNonNullPathArg(env, info[0], "prefix", &p)) return env.Null();
-    ShardedBatchJob* job = CreatePosixJob(env, POSIX_OP_MKDTEMP, "mkdtemp");
+    auto job = CreatePosixJob(env, POSIX_OP_MKDTEMP, "mkdtemp");
     if (!job) return RejectPosixUnavailable(env, "mkdtemp", p);
     job->dir_path = std::move(p);
     job->posix_return_buffer = (info.Length() >= 2 && info[1].IsBoolean()) && info[1].As<Napi::Boolean>().Value();
     uint32_t shard = Fnv1aShard(job->dir_path);
-    return DispatchPosixJob(env, job, shard);
+    return DispatchPosixJob(env, std::move(job), shard);
 }
 
 Napi::Value RmUring(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     std::string p;
     if (info.Length() < 1 || !ParseNonNullPathArg(env, info[0], "path", &p)) return env.Null();
-    ShardedBatchJob* job = CreatePosixJob(env, POSIX_OP_RM, "rm");
+    auto job = CreatePosixJob(env, POSIX_OP_RM, "rm");
     if (!job) return RejectPosixUnavailable(env, "rm", p);
     job->dir_path = std::move(p);
     job->posix_recursive = (info.Length() >= 2 && info[1].IsBoolean()) && info[1].As<Napi::Boolean>().Value();
@@ -243,11 +247,11 @@ Napi::Value RmUring(const Napi::CallbackInfo& info) {
         }
         job->walk = std::make_unique<ParallelWalkState>();
         Napi::Promise promise = job->deferred.Promise();
-        ctx->shard_pool->Submit(job);
+        ctx->shard_pool->Submit(job.release());
         return promise;
     }
     uint32_t shard = Fnv1aShard(job->dir_path);
-    return DispatchPosixJob(env, job, shard);
+    return DispatchPosixJob(env, std::move(job), shard);
 }
 
 Napi::Value MkdirRecursiveUring(const Napi::CallbackInfo& info) {
@@ -257,12 +261,12 @@ Napi::Value MkdirRecursiveUring(const Napi::CallbackInfo& info) {
     mode_t mode = (info.Length() >= 2 && info[1].IsNumber())
         ? static_cast<mode_t>(info[1].As<Napi::Number>().Uint32Value())
         : 0777;
-    ShardedBatchJob* job = CreatePosixJob(env, POSIX_OP_MKDIR_RECURSIVE, "mkdir");
+    auto job = CreatePosixJob(env, POSIX_OP_MKDIR_RECURSIVE, "mkdir");
     if (!job) return RejectPosixUnavailable(env, "mkdir", p);
     job->dir_path = std::move(p);
     job->mode = mode;
     uint32_t shard = Fnv1aShard(job->dir_path);
-    return DispatchPosixJob(env, job, shard);
+    return DispatchPosixJob(env, std::move(job), shard);
 }
 
 static inline Napi::Value PosixPathBatchCommon(
@@ -294,7 +298,7 @@ static inline Napi::Value PosixPathBatchCommon(
         return RejectPosixUnavailable(env, sys);
     }
 
-    ShardedBatchJob* job = new ShardedBatchJob(env);
+    auto job = std::make_unique<ShardedBatchJob>(env);
     job->kind = BATCH_JOB_POSIX;
     job->posix_op = op;
     job->posix_syscall_name = sys;
@@ -304,17 +308,14 @@ static inline Napi::Value PosixPathBatchCommon(
     for (uint32_t i = 0; i < n; ++i) {
         Napi::Value v = pathsArr.Get(i);
         if (env.IsExceptionPending()) {
-            delete job;
             return env.Undefined();
         }
         if (!v.IsString()) {
-            delete job;
             Napi::TypeError::New(env, "All paths in batch must be strings").ThrowAsJavaScriptException();
             return env.Null();
         }
         std::string p = v.As<Napi::String>().Utf8Value();
         if (p.find('\0') != std::string::npos) {
-            delete job;
             Napi::TypeError::New(env, "Path must be a string without null bytes").ThrowAsJavaScriptException();
             return env.Null();
         }
@@ -329,7 +330,7 @@ static inline Napi::Value PosixPathBatchCommon(
     }
 
     Napi::Promise promise = job->deferred.Promise();
-    ctx->shard_pool->Submit(job);
+    ctx->shard_pool->Submit(job.release());
     return promise;
 }
 

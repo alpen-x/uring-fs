@@ -10,6 +10,7 @@ struct ShardChainSlot {
     BatchSyscallId err_sys = BATCH_SYS_OPEN;
     size_t io_bytes = 0;
     bool active = false;
+    bool opened_ok = false;
     struct open_how how{};
 };
 

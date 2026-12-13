@@ -215,13 +215,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
                     ctx->restrictions_enabled_config,
                     ctx->ring_restrictions_supported
                 )) {
-                    uv_async_t* ah = ctx->shard_pool->TakeAsyncHandle();
-                    if (ah != nullptr) {
-                        ah->data = ctx;
-                        ctx->pending_uv_closes++;
-                        uv_close(reinterpret_cast<uv_handle_t*>(ah), RingContext::OnUvHandleClosed);
-                    }
-                    ctx->shard_pool.reset();
+                    ctx->TeardownShardPool();
                 }
             }
             napi_add_async_cleanup_hook(env, AsyncCleanupModule, ctx, nullptr);

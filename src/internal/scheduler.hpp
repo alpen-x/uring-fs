@@ -35,16 +35,10 @@ static void InitLinkedChainSqes(
     req->needs_retry = false;
     req->close_canceled = false;
 
-    if (req->use_openat2) {
-        PopulateOpenHow(&req->open_how_buf, open_flags, open_mode, req->resolve_flags, true);
-        io_uring_prep_openat2_direct(
-            out_sqes[0], req->dir_fd, req->path.c_str(), &req->open_how_buf, static_cast<unsigned>(slot)
-        );
-    } else {
-        io_uring_prep_openat_direct(
-            out_sqes[0], AT_FDCWD, req->path.c_str(), open_flags & ~O_CLOEXEC, open_mode, static_cast<unsigned>(slot)
-        );
-    }
+    PrepOpenDirectSqe(
+        out_sqes[0], req->use_openat2, req->dir_fd, req->path.c_str(),
+        open_flags, open_mode, req->resolve_flags, &req->open_how_buf, static_cast<unsigned>(slot)
+    );
     out_sqes[0]->flags |= IOSQE_IO_LINK;
     io_uring_prep_close_direct(out_sqes[num_sqes - 1], static_cast<unsigned>(slot));
 }
@@ -158,12 +152,10 @@ static LinkSchedResult TryScheduleLinkedReadPair1(IORequest* req) {
     req->close_canceled = false;
 
     struct io_uring_sqe* sqe0 = io_uring_get_sqe(&ctx->ring);
-    if (req->use_openat2) {
-        PopulateOpenHow(&req->open_how_buf, req->open_flags, req->mode, req->resolve_flags, true);
-        io_uring_prep_openat2_direct(sqe0, req->dir_fd, req->path.c_str(), &req->open_how_buf, static_cast<unsigned>(slot));
-    } else {
-        io_uring_prep_openat_direct(sqe0, AT_FDCWD, req->path.c_str(), req->open_flags & ~O_CLOEXEC, req->mode, static_cast<unsigned>(slot));
-    }
+    PrepOpenDirectSqe(
+        sqe0, req->use_openat2, req->dir_fd, req->path.c_str(),
+        req->open_flags, req->mode, req->resolve_flags, &req->open_how_buf, static_cast<unsigned>(slot)
+    );
     sqe0->flags |= IOSQE_IO_LINK;
     io_uring_sqe_set_data(sqe0, req);
 
@@ -443,8 +435,7 @@ static void DrainPendingQueue(RingContext* ctx) {
     }
 }
 
-static void OnPrepareFlush(uv_prepare_t* handle) {
-    RingContext* ctx = static_cast<RingContext*>(handle->data);
+static inline void FlushRingHook(RingContext* ctx) {
     if (!ctx || ctx->shutting_down) return;
     DrainPendingQueue(ctx);
     FlushSubmissions(ctx);
@@ -453,14 +444,12 @@ static void OnPrepareFlush(uv_prepare_t* handle) {
     }
 }
 
+static void OnPrepareFlush(uv_prepare_t* handle) {
+    FlushRingHook(static_cast<RingContext*>(handle->data));
+}
+
 static void OnCheckFlush(uv_check_t* handle) {
-    RingContext* ctx = static_cast<RingContext*>(handle->data);
-    if (!ctx || ctx->shutting_down) return;
-    DrainPendingQueue(ctx);
-    FlushSubmissions(ctx);
-    if (ctx->pending_queue.empty() && ctx->pending_pair2_queue.empty() && ctx->unsubmitted_sqes == 0) {
-        DisarmPrepareHookIfNeeded(ctx);
-    }
+    FlushRingHook(static_cast<RingContext*>(handle->data));
 }
 
 
