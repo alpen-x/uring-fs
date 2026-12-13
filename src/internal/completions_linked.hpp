@@ -209,6 +209,17 @@ static inline void HandleLinkedReadFile(
             EnqueueAsyncCloseDirect(req->ctx, req->direct_slot);
             req->direct_slot = -1;
             finished_requests.push_back(req);
+        } else if (req->use_openat2) {
+            if (req->buffer) {
+                req->ctx->optimistic_pool.Release(req->buffer, req->buffer_capacity, req->ctx->default_optimistic_read_size);
+                req->buffer = nullptr;
+                req->buffer_capacity = 0;
+            }
+            req->close_canceled = true;
+            req->optimistic_read_size = 0;
+            req->size = 0;
+            req->offset = 0;
+            RetryLinkedViaUnlinkedOpen(req);
         } else {
             req->stage = STAGE_STATX;
             ScheduleStage(req);
@@ -404,6 +415,30 @@ static inline void HandleLinkedCqe(
 ) {
     int cqe_idx = req->linked_stage_index++;
     req->pending_linked_cqes--;
+
+    if (req->cancel_requested) {
+        if (cqe_idx == 0 && res >= 0 && req->stage == STAGE_OPEN) {
+            req->open_succeeded = true;
+        }
+        if (req->pending_linked_cqes > 0) {
+            return;
+        }
+        bool has_close_sqe = !(req->op == OP_READ_FILE && req->stage == STAGE_OPEN);
+        bool close_succeeded = has_close_sqe && (res >= 0);
+        req->is_linked_chain = false;
+        req->saved_errno = ECANCELED;
+        req->failed_syscall = "cancel";
+        if (req->direct_slot >= 0) {
+            if (req->open_succeeded && !close_succeeded) {
+                EnqueueAsyncCloseDirect(req->ctx, req->direct_slot);
+            } else {
+                req->ctx->direct_slots.Free(req->direct_slot);
+            }
+            req->direct_slot = -1;
+        }
+        finished_requests.push_back(req);
+        return;
+    }
 
     switch (req->op) {
         case OP_WRITE_FILE:

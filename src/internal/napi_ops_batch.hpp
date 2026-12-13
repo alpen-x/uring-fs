@@ -14,6 +14,43 @@ Napi::Value IsShardPoolAvailable(const Napi::CallbackInfo& info) {
     return Napi::Boolean::New(info.Env(), avail);
 }
 
+static inline bool ParseBatchBeneathArgs(
+    Napi::Env env,
+    const Napi::CallbackInfo& info,
+    size_t fd_idx,
+    size_t flags_idx,
+    ShardedBatchJob* job,
+    bool allow_minus1_sentinel
+) {
+    if (info.Length() <= fd_idx || info[fd_idx].IsUndefined() || info[fd_idx].IsNull()) {
+        return true;
+    }
+    if (!info[fd_idx].IsNumber()) {
+        Napi::TypeError::New(env, "Batch beneath dirFd must be a number").ThrowAsJavaScriptException();
+        return false;
+    }
+    int32_t dirFd = info[fd_idx].As<Napi::Number>().Int32Value();
+    int64_t rFlags = 0;
+    if (info.Length() > flags_idx && !info[flags_idx].IsUndefined() && !info[flags_idx].IsNull()) {
+        if (!info[flags_idx].IsNumber()) {
+            Napi::TypeError::New(env, "Batch resolveFlags must be a number").ThrowAsJavaScriptException();
+            return false;
+        }
+        rFlags = info[flags_idx].As<Napi::Number>().Int64Value();
+    }
+    if (allow_minus1_sentinel && dirFd == -1 && rFlags == 0) {
+        return true;
+    }
+    if (dirFd < 0 || rFlags < 0) {
+        Napi::RangeError::New(env, "Batch beneath dirFd and resolveFlags must be >= 0").ThrowAsJavaScriptException();
+        return false;
+    }
+    job->dir_fd = dirFd;
+    job->use_openat2 = true;
+    job->resolve_flags = static_cast<uint64_t>(rFlags);
+    return true;
+}
+
 Napi::Value ReadFilesBatchUring(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (info.Length() < 1 || !info[0].IsArray()) {
@@ -42,8 +79,14 @@ Napi::Value ReadFilesBatchUring(const Napi::CallbackInfo& info) {
     }
 
     ShardedBatchJob* job = new ShardedBatchJob(env);
+    job->kind = BATCH_JOB_READ;
     job->is_write = false;
+    job->active_req_weight = n;
     job->optimistic_read_size = opt_size;
+    if (!ParseBatchBeneathArgs(env, info, 2, 3, job, false)) {
+        delete job;
+        return env.Null();
+    }
     job->items.resize(n);
 
     for (uint32_t i = 0; i < n; ++i) {
@@ -107,6 +150,9 @@ Napi::Value WriteFilesBatchUring(const Napi::CallbackInfo& info) {
     bool flushAfterWrite = (info.Length() >= 5 && info[4].IsBoolean())
         ? info[4].As<Napi::Boolean>().Value()
         : false;
+    bool atomicWrite = (info.Length() >= 8 && info[7].IsBoolean())
+        ? info[7].As<Napi::Boolean>().Value()
+        : false;
 
     RingContext* ctx = GetContext(env);
     if (!EnsureCredentialsSafe(ctx) || !ctx->shard_pool || !ctx->shard_pool->IsReady()) {
@@ -116,10 +162,17 @@ Napi::Value WriteFilesBatchUring(const Napi::CallbackInfo& info) {
     }
 
     ShardedBatchJob* job = new ShardedBatchJob(env);
+    job->kind = BATCH_JOB_WRITE;
     job->is_write = true;
+    job->active_req_weight = n;
     job->open_flags = openFlags;
     job->mode = mode;
     job->flush_after_write = flushAfterWrite;
+    job->atomic_write = atomicWrite;
+    if (!ParseBatchBeneathArgs(env, info, 5, 6, job, true)) {
+        delete job;
+        return env.Null();
+    }
     job->items.resize(n);
 
     size_t total_write_bytes = 0;
@@ -177,9 +230,21 @@ Napi::Value WriteFilesBatchUring(const Napi::CallbackInfo& info) {
                 return env.Null();
             }
             total_write_bytes += len;
-            item.owned_utf8.assign(ptr, len);
-            item.write_ptr = item.owned_utf8.data();
             item.write_len = len;
+            if (!job->write_staging.Append(ptr, len, &item.slab_offset)) {
+                delete job;
+                Napi::RangeError::New(env, "writeFilesBatch failed to stage payload bytes").ThrowAsJavaScriptException();
+                return env.Null();
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < n; ++i) {
+        BatchFileItem& item = job->items[i];
+        if (item.owned_utf8.empty()) {
+            item.write_ptr = (job->write_staging.len > 0 && item.write_len > 0)
+                ? (job->write_staging.data + item.slab_offset)
+                : "";
         }
     }
 
@@ -191,6 +256,117 @@ Napi::Value WriteFilesBatchUring(const Napi::CallbackInfo& info) {
 
     Napi::Promise promise = job->deferred.Promise();
     ctx->shard_pool->Submit(job);
+    return promise;
+}
+
+Napi::Value StatFilesBatchUring(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsArray()) {
+        Napi::TypeError::New(env, "Expected arguments: (paths: string[], isLstat?: boolean, dirFd?: number, resolveFlags?: number)").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    Napi::Array pathsArr = info[0].As<Napi::Array>();
+    uint32_t n = pathsArr.Length();
+    if (n > MAX_BATCH_ITEMS) {
+        Napi::RangeError::New(env, "statFilesBatch exceeds maximum batch size of 65536 items").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+
+    RingContext* ctx = GetContext(env);
+    if (!EnsureCredentialsSafe(ctx) || !ctx->shard_pool || !ctx->shard_pool->IsReady()) {
+        Napi::Promise::Deferred deferred = Napi::Promise::Deferred::New(env);
+        deferred.Reject(CreateErrnoError(env, EPERM, "io_uring", ""));
+        return deferred.Promise();
+    }
+
+    bool isLstat = (info.Length() >= 2 && info[1].IsBoolean()) && info[1].As<Napi::Boolean>().Value();
+    ShardedBatchJob* job = new ShardedBatchJob(env);
+    job->kind = BATCH_JOB_STATX;
+    job->is_lstat = isLstat;
+    job->active_req_weight = n;
+    if (!ParseBatchBeneathArgs(env, info, 2, 3, job, false)) {
+        delete job;
+        return env.Null();
+    }
+    job->items.resize(n);
+    job->stat_packed.assign(static_cast<size_t>(n) * STAT_PACKED_STRIDE, 0.0);
+
+    for (uint32_t i = 0; i < n; ++i) {
+        Napi::Value v = pathsArr.Get(i);
+        if (env.IsExceptionPending()) {
+            delete job;
+            return env.Undefined();
+        }
+        if (!v.IsString()) {
+            delete job;
+            Napi::TypeError::New(env, "All paths in statFilesBatch must be strings").ThrowAsJavaScriptException();
+            return env.Null();
+        }
+        std::string p = v.As<Napi::String>().Utf8Value();
+        if (p.find('\0') != std::string::npos) {
+            delete job;
+            Napi::TypeError::New(env, "Path must be a string without null bytes").ThrowAsJavaScriptException();
+            return env.Null();
+        }
+        job->items[i].path = std::move(p);
+        job->items[i].target_shard = (n > 0)
+            ? static_cast<uint32_t>((static_cast<uint64_t>(i) * SHARD_COUNT) / n)
+            : 0U;
+    }
+
+    ctx->active_requests += n;
+    ctx->stats.total_requests += n;
+    if (ctx->active_requests > ctx->stats.peak_in_flight) {
+        ctx->stats.peak_in_flight = ctx->active_requests;
+    }
+
+    Napi::Promise promise = job->deferred.Promise();
+    ctx->shard_pool->Submit(job);
+    return promise;
+}
+
+Napi::Value ReaddirBatchUring(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsString()) {
+        Napi::TypeError::New(env, "Expected arguments: (dirPath: string, withTypes?: boolean, withStat?: boolean, recursive?: boolean, bufferNames?: boolean)").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    std::string dirPath = info[0].As<Napi::String>().Utf8Value();
+    if (dirPath.find('\0') != std::string::npos) {
+        Napi::TypeError::New(env, "Path must be a string without null bytes").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+
+    RingContext* ctx = GetContext(env);
+    if (!EnsureCredentialsSafe(ctx) || !ctx->shard_pool || !ctx->shard_pool->IsReady()) {
+        Napi::Promise::Deferred deferred = Napi::Promise::Deferred::New(env);
+        deferred.Reject(CreateErrnoError(env, EPERM, "io_uring", dirPath));
+        return deferred.Promise();
+    }
+
+    ShardedBatchJob* job = new ShardedBatchJob(env);
+    job->kind = BATCH_JOB_READDIR;
+    job->dir_path = std::move(dirPath);
+    job->readdir_with_types = (info.Length() >= 2 && info[1].IsBoolean()) && info[1].As<Napi::Boolean>().Value();
+    job->readdir_with_stat = (info.Length() >= 3 && info[2].IsBoolean()) && info[2].As<Napi::Boolean>().Value();
+    job->readdir_recursive = (info.Length() >= 4 && info[3].IsBoolean()) && info[3].As<Napi::Boolean>().Value();
+    job->readdir_buffer_names = (info.Length() >= 5 && info[4].IsBoolean()) && info[4].As<Napi::Boolean>().Value();
+    job->active_req_weight = 1;
+
+    ctx->active_requests += 1;
+    ctx->stats.total_requests += 1;
+    if (ctx->active_requests > ctx->stats.peak_in_flight) {
+        ctx->stats.peak_in_flight = ctx->active_requests;
+    }
+
+    Napi::Promise promise = job->deferred.Promise();
+    if (job->readdir_recursive) {
+        job->walk = std::make_unique<ParallelWalkState>();
+        ctx->shard_pool->Submit(job);
+    } else {
+        uint32_t targetShard = Fnv1aShard(job->dir_path);
+        ctx->shard_pool->SubmitSingleShard(job, targetShard);
+    }
     return promise;
 }
 

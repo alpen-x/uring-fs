@@ -54,6 +54,7 @@ static inline Napi::Value DispatchHandleRequest(IORequest* req) {
     }
     ctx->active_requests++;
     ctx->stats.total_requests++;
+    ctx->last_cancel_token = req->cancel_token;
     RefEventLoopIfNeeded(ctx);
     ScheduleStage(req);
     return promise;

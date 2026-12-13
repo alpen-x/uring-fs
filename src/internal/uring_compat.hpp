@@ -20,10 +20,16 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/socket.h>
 #include <sys/sysmacros.h>
 #include <sys/uio.h>
 #include <linux/falloc.h>
+#if defined(__has_include)
+#if __has_include(<linux/openat2.h>)
+#include <linux/openat2.h>
+#endif
+#endif
 #include <string>
 #include <cstring>
 #include <cstdlib>
@@ -76,6 +82,47 @@
 #ifndef SPLICE_F_MOVE
 #define SPLICE_F_MOVE 1
 #endif
+
+#ifndef __O_TMPFILE
+#define __O_TMPFILE 020000000
+#endif
+
+#ifndef RESOLVE_NO_XDEV
+#define RESOLVE_NO_XDEV 0x01
+#endif
+#ifndef RESOLVE_NO_MAGICLINKS
+#define RESOLVE_NO_MAGICLINKS 0x02
+#endif
+#ifndef RESOLVE_NO_SYMLINKS
+#define RESOLVE_NO_SYMLINKS 0x04
+#endif
+#ifndef RESOLVE_BENEATH
+#define RESOLVE_BENEATH 0x08
+#endif
+#ifndef RESOLVE_IN_ROOT
+#define RESOLVE_IN_ROOT 0x10
+#endif
+#ifndef RESOLVE_CACHED
+#define RESOLVE_CACHED 0x20
+#endif
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
+
+static constexpr uint64_t ALL_OPENAT2_RESOLVE_FLAGS =
+    RESOLVE_NO_XDEV | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH | RESOLVE_IN_ROOT | RESOLVE_CACHED;
+
+inline void PopulateOpenHow(struct open_how* how, int open_flags, mode_t mode, uint64_t resolve_flags, bool is_direct) {
+    std::memset(how, 0, sizeof(*how));
+    int eff_flags = is_direct ? (open_flags & ~O_CLOEXEC) : (open_flags | O_CLOEXEC);
+    how->flags = static_cast<__u64>(static_cast<uint32_t>(eff_flags));
+    bool takes_mode = ((eff_flags & O_CREAT) != 0) || ((eff_flags & __O_TMPFILE) == __O_TMPFILE);
+    if ((eff_flags & O_PATH) != 0) {
+        takes_mode = false;
+    }
+    how->mode = takes_mode ? static_cast<__u64>(mode & 07777U) : 0ULL;
+    how->resolve = static_cast<__u64>(resolve_flags);
+}
 
 #ifndef IORING_SETUP_CQSIZE
 #define IORING_SETUP_CQSIZE (1U << 3)

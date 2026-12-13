@@ -157,6 +157,11 @@ static inline void HandleUnlinkedOpen(
             req->stage = STAGE_FADVISE;
             ScheduleStage(req);
             break;
+        case OP_STAT:
+        case OP_LSTAT:
+            req->stage = STAGE_STATX;
+            ScheduleStage(req);
+            break;
         default:
             break;
     }
@@ -172,6 +177,9 @@ static inline void HandleUnlinkedStatx(
             req->saved_errno = -res;
             req->failed_syscall = (req->op == OP_LSTAT) ? "lstat"
                 : (req->op == OP_FH_STAT) ? "fstat" : "stat";
+        }
+        if ((req->op == OP_STAT || req->op == OP_LSTAT) && req->fd >= 0) {
+            CloseRequestDescriptor(req);
         }
         finished_requests.push_back(req);
         return;

@@ -51,6 +51,7 @@ enum OperationType {
 };
 
 enum RequestStage {
+    STAGE_OPEN_DIRFD,
     STAGE_OPEN,
     STAGE_OPEN_DIRECT,
     STAGE_STATX,
@@ -91,8 +92,14 @@ struct IORequest {
 
     std::string path;
     std::string dest_path;
+    std::string dir_path;
     int fd;
     int dest_fd;
+    int dir_fd = AT_FDCWD;
+    bool owns_dir_fd = false;
+    bool use_openat2 = false;
+    uint64_t resolve_flags = 0;
+    struct open_how open_how_buf = {};
     int pipefd[2];
     int open_flags;
     int copy_flags;
@@ -110,6 +117,8 @@ struct IORequest {
     bool skip_linked;
     bool close_canceled = false;
     bool continue_short_read = false;
+    uint64_t cancel_token = 0;
+    bool cancel_requested = false;
 
     bool owns_descriptor;
     bool buffer_is_external;
@@ -163,6 +172,7 @@ struct RingStats {
     uint64_t overflow_queued = 0;
     uint64_t credential_resets = 0;
     uint64_t cq_overflows = 0;
+    uint64_t cancel_requests = 0;
     uint32_t queue_depth = 0;
 };
 

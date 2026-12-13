@@ -5,6 +5,32 @@ All notable changes to `uring-fs` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - Unreleased
+
+### Added
+- **Kernel-Level Sandbox Confinement (`IORING_OP_OPENAT2` & `RESOLVE_*`):**
+  - Added `openBeneath`, `readFileBeneath`, `writeFileBeneath`, `statBeneath`, and `lstatBeneath` powered by `IORING_OP_OPENAT2` / `io_uring_prep_openat2_direct` on Linux `5.6+`, enforcing `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS` in kernel VFS with zero user-space `realpath` TOCTOU.
+  - Exported `RESOLVE_NO_XDEV`, `RESOLVE_NO_MAGICLINKS`, `RESOLVE_NO_SYMLINKS`, `RESOLVE_BENEATH`, `RESOLVE_IN_ROOT`, and `RESOLVE_CACHED` constants.
+  - Added `{ beneath, resolve }` confinement options to 4-shard batched `readFiles()` and `writeFiles()`, plus `UringFileHandle.prototype.path`.
+- **4-Shard Batched Metadata & Off-`libuv` Directory Engine:**
+  - Added `statFiles(paths, options?)` and `lstatFiles(paths, options?)` running across 4 `io_uring` shard rings (`IORING_OP_STATX`, supporting `{ bigint, throwOnError, beneath, resolve }`).
+  - Added `readdir(dirPath, options?)` and `UringDirent` executing directory traversal off Node's `libuv` threadpool with native `io_uring` `STATX` enrichment (`{ withFileTypes, recursive, stat, bigint, encoding: 'buffer' | ... }`).
+  - Added `{ bigint: true }` support to `stat()`, `lstat()`, `UringFileHandle.prototype.stat()`, and `UringStats`.
+- **Full `node:fs/promises` POSIX Surface (Off-`libuv`):**
+  - Added `truncate`, `readlink`, `realpath`, `chmod`, `chown`, `lchown`, `utimes`, `lutimes`, `mkdtemp`, and `rm` (`{ recursive, force, maxRetries, retryDelay }` using batched `IORING_OP_UNLINKAT` SQEs on shard rings).
+  - Added exception-free C++ off-`libuv` `mkdir({ recursive: true })` (`mkdirRecursive`) and 4-shard intra-directory `writeFiles(entries, { atomic: true })` (via `IORING_OP_RENAMEAT`).
+  - Added `truncate()`, `chmod()`, `chown()`, and `utimes()` to `UringFileHandle`.
+- **True Kernel Cancellation (`IORING_OP_ASYNC_CANCEL`):**
+  - Wired `AbortSignal` on native `io_uring` operations to `io_uring_prep_cancel64` (`IORING_OP_ASYNC_CANCEL`) with monotonic ABA-safe cancel tokens and DMA-safe deferred `IORequest` destruction after kernel CQEs drain.
+  - Added `cancelRequests` telemetry counter to `getRingStats()`.
+- **Compatibility:** Preserved `NAPI_VERSION=8` (`engines.node >= 18.0.0`) runtime compatibility with zero breaking changes while targeting active LTS Node `22.x`/`24.x` in CI.
+
+### Optimized & Hardened
+- **4-Shard Parallel Recursive Walk & Direct `SYS_getdents64` (`src/internal/getdents_walk.hpp`, `dir_ops.hpp`, `posix_offload.hpp`):** Replaced `fdopendir`/`readdir` (`32 KB` `malloc` churn per directory) with scratch-buffered `SYS_getdents64` and distributed recursive `readdir` and `rm` directory walks across all 4 shards.
+- **Per-Shard Wakeups & Microtask Auto-Batching (`sharded_ring_pool.hpp`, `ops_posix.js`, `posix_offload.hpp`):** Replaced `cv_work_.notify_all()` thundering herd with per-shard `cv_shards_[SHARD_COUNT]` (`notify_one()`), added stack-buffer fast-paths for `readlink`/`realpath`, and added microtask auto-batching (`readlinkBatch` / `realpathBatch`) across 4 shards.
+- **NUL-Delimited String Slab & Lazy `UringStats` Dates (`shard_complete.hpp`, `ops_dir.js`, `lib/stats.js`):** Packed `readdir` names and parent paths into a single NUL-delimited `Napi::String` (eliminating `N` per-entry N-API crossings), eliminated intermediate objects in `UringStats.fromPacked()`, and converted `atime`/`mtime`/`ctime`/`birthtime` to lazy prototype getters/setters.
+- **Contiguous Write Staging Slab & 1-SQE `lstatFiles({ beneath })` Fast-Path (`napi_ops_batch.hpp`, `shard_stat_ops.hpp`, `openat2_ops.hpp`):** Replaced per-item write staging allocations with a single contiguous `write_slab`, added a 1-SQE `statx(dir_fd, name, AT_SYMLINK_NOFOLLOW)` fast-path for direct children in `lstatFiles({ beneath })`, and added C++ boundary guards (`ParseRelPathArg` NUL-byte check, negative `resolveFlags` `RangeError`, `DoubleSecToTimespec` `time_t` clamping, and `io_uring_sq_space_left` pre-check).
+
 ## [1.4.0] - 2026-12-05
 
 ### Added

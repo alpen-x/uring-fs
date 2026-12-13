@@ -5,12 +5,25 @@
 
 static void PrepSqeBody(struct io_uring_sqe* sqe, IORequest* req, RequestStage stage) {
     switch (stage) {
+        case STAGE_OPEN_DIRFD:
+            io_uring_prep_openat(sqe, AT_FDCWD, req->dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+            break;
         case STAGE_OPEN:
-            io_uring_prep_openat(sqe, AT_FDCWD, req->path.c_str(), req->open_flags | O_CLOEXEC, req->mode);
+            if (req->use_openat2) {
+                PopulateOpenHow(&req->open_how_buf, req->open_flags, req->mode, req->resolve_flags, false);
+                io_uring_prep_openat2(sqe, req->dir_fd, req->path.c_str(), &req->open_how_buf);
+            } else {
+                io_uring_prep_openat(sqe, AT_FDCWD, req->path.c_str(), req->open_flags | O_CLOEXEC, req->mode);
+            }
             break;
         case STAGE_OPEN_DIRECT: {
-            int open_flags = req->open_flags & ~O_CLOEXEC;
-            io_uring_prep_openat_direct(sqe, AT_FDCWD, req->path.c_str(), open_flags, req->mode, static_cast<unsigned>(req->direct_slot));
+            if (req->use_openat2) {
+                PopulateOpenHow(&req->open_how_buf, req->open_flags, req->mode, req->resolve_flags, true);
+                io_uring_prep_openat2_direct(sqe, req->dir_fd, req->path.c_str(), &req->open_how_buf, static_cast<unsigned>(req->direct_slot));
+            } else {
+                int open_flags = req->open_flags & ~O_CLOEXEC;
+                io_uring_prep_openat_direct(sqe, AT_FDCWD, req->path.c_str(), open_flags, req->mode, static_cast<unsigned>(req->direct_slot));
+            }
             break;
         }
         case STAGE_OPEN_DEST: {
@@ -22,7 +35,9 @@ static void PrepSqeBody(struct io_uring_sqe* sqe, IORequest* req, RequestStage s
             break;
         }
         case STAGE_STATX:
-            if (req->op == OP_STAT) {
+            if ((req->op == OP_STAT || req->op == OP_LSTAT) && req->fd >= 0) {
+                io_uring_prep_statx(sqe, req->fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS | STATX_BTIME, &req->stx);
+            } else if (req->op == OP_STAT) {
                 io_uring_prep_statx(sqe, AT_FDCWD, req->path.c_str(), 0, STATX_BASIC_STATS | STATX_BTIME, &req->stx);
             } else if (req->op == OP_LSTAT) {
                 io_uring_prep_statx(sqe, AT_FDCWD, req->path.c_str(), AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS | STATX_BTIME, &req->stx);

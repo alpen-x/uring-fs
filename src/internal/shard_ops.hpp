@@ -1,7 +1,7 @@
 #ifndef URING_FS_INTERNAL_SHARD_OPS_HPP
 #define URING_FS_INTERNAL_SHARD_OPS_HPP
 
-#include "shard_fallbacks.hpp"
+#include "shard_atomic_write.hpp"
 
 static inline void RunShardRead(uint32_t shard_id, ShardWorker& w, ShardedBatchJob* job, const std::atomic<bool>& stop_flag) {
     std::vector<size_t> my_indices;
@@ -23,7 +23,7 @@ static inline void RunShardRead(uint32_t shard_id, ShardWorker& w, ShardedBatchJ
     }
     if (opt_size == 0 || !w.ring_ok || !w.direct_ok || !w.EnsureScratch(opt_size, max_chains)) {
         for (size_t idx : my_indices) {
-            FinishReadFallback(job->items[idx], local_slab, static_cast<int32_t>(shard_id));
+            FinishReadFallback(job, job->items[idx], local_slab, static_cast<int32_t>(shard_id));
         }
         job->slabs[shard_id] = std::move(local_slab);
         return;
@@ -62,7 +62,12 @@ static inline void RunShardRead(uint32_t shard_id, ShardWorker& w, ShardedBatchJ
             st.active = true;
 
             struct io_uring_sqe* s1 = io_uring_get_sqe(&w.ring);
-            io_uring_prep_openat_direct(s1, AT_FDCWD, item.path.c_str(), O_RDONLY, 0, slot);
+            if (job->use_openat2) {
+                PopulateOpenHow(&st.how, O_RDONLY, 0, job->resolve_flags, true);
+                io_uring_prep_openat2_direct(s1, job->dir_fd, item.path.c_str(), &st.how, slot);
+            } else {
+                io_uring_prep_openat_direct(s1, AT_FDCWD, item.path.c_str(), O_RDONLY, 0, slot);
+            }
             s1->flags |= IOSQE_IO_LINK;
             io_uring_sqe_set_data64(s1, slot);
 
@@ -170,7 +175,7 @@ static inline void RunShardRead(uint32_t shard_id, ShardWorker& w, ShardedBatchJ
         }
         if (!deferred_fallbacks.empty()) {
             for (size_t fb_idx : deferred_fallbacks) {
-                FinishReadFallback(job->items[fb_idx], local_slab, static_cast<int32_t>(shard_id));
+                FinishReadFallback(job, job->items[fb_idx], local_slab, static_cast<int32_t>(shard_id));
             }
             deferred_fallbacks.clear();
         }
@@ -182,19 +187,19 @@ static inline void RunShardRead(uint32_t shard_id, ShardWorker& w, ShardedBatchJ
     job->total_cqes.fetch_add(cqes, std::memory_order_relaxed);
 }
 
-static inline void RunShardWrite(uint32_t shard_id, ShardWorker& w, ShardedBatchJob* job, const std::atomic<bool>& stop_flag) {
-    std::vector<size_t> my_indices;
-    my_indices.reserve(job->items.size() / SHARD_COUNT + 4);
-    for (size_t i = 0; i < job->items.size(); ++i) {
-        if (job->items[i].target_shard == shard_id) {
-            my_indices.push_back(i);
-        }
-    }
+static inline void RunShardWriteCore(
+    uint32_t shard_id,
+    ShardWorker& w,
+    ShardedBatchJob* job,
+    const std::vector<size_t>& my_indices,
+    int raw_open_flags,
+    const std::atomic<bool>& stop_flag
+) {
     if (my_indices.empty()) return;
 
     if (!w.ring_ok || !w.direct_ok) {
         for (size_t idx : my_indices) {
-            FinishWriteFallback(job->items[idx], job->open_flags, job->mode, job->flush_after_write, 0, false);
+            FinishWriteFallback(job, job->items[idx], raw_open_flags, job->mode, job->flush_after_write, 0, false);
         }
         return;
     }
@@ -234,8 +239,8 @@ static inline void RunShardWrite(uint32_t shard_id, ShardWorker& w, ShardedBatch
     uint64_t submits = 0;
     uint64_t cqes = 0;
     uint32_t in_flight_cqes = 0;
-    int open_flags = job->open_flags & ~O_CLOEXEC;
-    bool is_append = (job->open_flags & O_APPEND) != 0;
+    int open_flags = raw_open_flags & ~O_CLOEXEC;
+    bool is_append = (raw_open_flags & O_APPEND) != 0;
 
     auto has_active_path = [&](const std::string& p) -> bool {
         if (!has_dup_paths) return false;
@@ -257,7 +262,7 @@ static inline void RunShardWrite(uint32_t shard_id, ShardWorker& w, ShardedBatch
             cursor++;
 
             if (item.write_len > MAX_IO_CHUNK) {
-                FinishWriteFallback(item, job->open_flags, job->mode, job->flush_after_write, 0, false);
+                FinishWriteFallback(job, item, raw_open_flags, job->mode, job->flush_after_write, 0, false);
                 completed++;
                 continue;
             }
@@ -273,7 +278,12 @@ static inline void RunShardWrite(uint32_t shard_id, ShardWorker& w, ShardedBatch
             st.active = true;
 
             struct io_uring_sqe* s1 = io_uring_get_sqe(&w.ring);
-            io_uring_prep_openat_direct(s1, AT_FDCWD, item.path.c_str(), open_flags, job->mode, slot);
+            if (job->use_openat2) {
+                PopulateOpenHow(&st.how, open_flags, job->mode, job->resolve_flags, true);
+                io_uring_prep_openat2_direct(s1, job->dir_fd, item.path.c_str(), &st.how, slot);
+            } else {
+                io_uring_prep_openat_direct(s1, AT_FDCWD, item.path.c_str(), open_flags, job->mode, slot);
+            }
             s1->flags |= IOSQE_IO_LINK;
             io_uring_sqe_set_data64(s1, slot);
 
@@ -387,16 +397,64 @@ static inline void RunShardWrite(uint32_t shard_id, ShardWorker& w, ShardedBatch
         }
         if (!deferred_fallbacks.empty()) {
             for (const auto& fb : deferred_fallbacks) {
-                FinishWriteFallback(job->items[fb.item_idx], job->open_flags, job->mode, job->flush_after_write,
+                FinishWriteFallback(job, job->items[fb.item_idx], raw_open_flags, job->mode, job->flush_after_write,
                     fb.already_written, fb.already_opened);
             }
             deferred_fallbacks.clear();
         }
     }
 
+    (void)shard_id;
     job->total_sqes.fetch_add(sqes, std::memory_order_relaxed);
     job->total_submits.fetch_add(submits, std::memory_order_relaxed);
     job->total_cqes.fetch_add(cqes, std::memory_order_relaxed);
+}
+
+static inline void RunShardWrite(uint32_t shard_id, ShardWorker& w, ShardedBatchJob* job, const std::atomic<bool>& stop_flag) {
+    std::vector<size_t> my_indices;
+    my_indices.reserve(job->items.size() / SHARD_COUNT + 4);
+    for (size_t i = 0; i < job->items.size(); ++i) {
+        if (job->items[i].target_shard == shard_id) {
+            my_indices.push_back(i);
+        }
+    }
+    if (my_indices.empty()) return;
+
+    if (!job->atomic_write) {
+        RunShardWriteCore(shard_id, w, job, my_indices, job->open_flags, stop_flag);
+        return;
+    }
+
+    static std::atomic<uint64_t> g_atomic_seq{0};
+    size_t count = my_indices.size();
+    std::vector<std::string> orig_paths(count);
+    std::vector<std::string> tmp_paths(count);
+    for (size_t k = 0; k < count; ++k) {
+        size_t idx = my_indices[k];
+        orig_paths[k] = std::move(job->items[idx].path);
+        uint64_t seq = g_atomic_seq.fetch_add(1, std::memory_order_relaxed);
+        tmp_paths[k] = MakeIntraDirTempPath(orig_paths[k], shard_id, seq);
+        job->items[idx].path = tmp_paths[k];
+    }
+
+    RunShardWriteCore(shard_id, w, job, my_indices, O_WRONLY | O_CREAT | O_EXCL, stop_flag);
+
+    std::vector<size_t> ok_indices;
+    std::vector<std::string> ok_tmps;
+    ok_indices.reserve(count);
+    ok_tmps.reserve(count);
+    for (size_t k = 0; k < count; ++k) {
+        size_t idx = my_indices[k];
+        job->items[idx].path = std::move(orig_paths[k]);
+        if (job->items[idx].saved_errno == 0) {
+            ok_indices.push_back(idx);
+            ok_tmps.push_back(std::move(tmp_paths[k]));
+        } else {
+            CleanupAtomicTempFile(job->dir_fd, tmp_paths[k]);
+        }
+    }
+
+    RenameAtomicBatchOnRing(w, job, ok_indices, ok_tmps, stop_flag);
 }
 
 #endif // URING_FS_INTERNAL_SHARD_OPS_HPP

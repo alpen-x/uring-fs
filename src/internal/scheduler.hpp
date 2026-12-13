@@ -35,9 +35,16 @@ static void InitLinkedChainSqes(
     req->needs_retry = false;
     req->close_canceled = false;
 
-    io_uring_prep_openat_direct(
-        out_sqes[0], AT_FDCWD, req->path.c_str(), open_flags & ~O_CLOEXEC, open_mode, static_cast<unsigned>(slot)
-    );
+    if (req->use_openat2) {
+        PopulateOpenHow(&req->open_how_buf, open_flags, open_mode, req->resolve_flags, true);
+        io_uring_prep_openat2_direct(
+            out_sqes[0], req->dir_fd, req->path.c_str(), &req->open_how_buf, static_cast<unsigned>(slot)
+        );
+    } else {
+        io_uring_prep_openat_direct(
+            out_sqes[0], AT_FDCWD, req->path.c_str(), open_flags & ~O_CLOEXEC, open_mode, static_cast<unsigned>(slot)
+        );
+    }
     out_sqes[0]->flags |= IOSQE_IO_LINK;
     io_uring_prep_close_direct(out_sqes[num_sqes - 1], static_cast<unsigned>(slot));
 }
@@ -118,7 +125,7 @@ static LinkSchedResult TryScheduleLinked3Sqe(
 // - When optimistic_read_size == 0: links OPENAT_DIRECT(slot) -> STATX(path) in Pair 1, then READ(slot) -> CLOSE_DIRECT(slot) in Pair 2.
 static LinkSchedResult TryScheduleLinkedReadPair1(IORequest* req) {
     RingContext* ctx = req->ctx;
-    if (!ctx->direct_slots.supported) {
+    if (!ctx->direct_slots.supported || (req->use_openat2 && req->optimistic_read_size == 0)) {
         return LinkSchedResult::FallbackUnlinked;
     }
     if (!HasSqSpaceForChain(ctx, 2)) {
@@ -151,7 +158,12 @@ static LinkSchedResult TryScheduleLinkedReadPair1(IORequest* req) {
     req->close_canceled = false;
 
     struct io_uring_sqe* sqe0 = io_uring_get_sqe(&ctx->ring);
-    io_uring_prep_openat_direct(sqe0, AT_FDCWD, req->path.c_str(), req->open_flags & ~O_CLOEXEC, req->mode, static_cast<unsigned>(slot));
+    if (req->use_openat2) {
+        PopulateOpenHow(&req->open_how_buf, req->open_flags, req->mode, req->resolve_flags, true);
+        io_uring_prep_openat2_direct(sqe0, req->dir_fd, req->path.c_str(), &req->open_how_buf, static_cast<unsigned>(slot));
+    } else {
+        io_uring_prep_openat_direct(sqe0, AT_FDCWD, req->path.c_str(), req->open_flags & ~O_CLOEXEC, req->mode, static_cast<unsigned>(slot));
+    }
     sqe0->flags |= IOSQE_IO_LINK;
     io_uring_sqe_set_data(sqe0, req);
 

@@ -274,12 +274,61 @@ static inline void HandleStageSimpleMeta(
     finished_requests.push_back(req);
 }
 
+static inline void HandleStageOpenDirFd(
+    IORequest* req,
+    int res,
+    std::vector<IORequest*>& finished_requests
+) {
+    if (res < 0) {
+        req->saved_errno = -res;
+        req->failed_syscall = "open";
+        req->path = req->dir_path;
+        finished_requests.push_back(req);
+        return;
+    }
+    req->dir_fd = res;
+    req->owns_dir_fd = true;
+    req->stage = STAGE_OPEN;
+    ScheduleStage(req);
+}
+
 static inline void HandleUnlinkedStage(
     IORequest* req,
     int res,
     std::vector<IORequest*>& finished_requests
 ) {
+    if (req->cancel_requested && req->stage != STAGE_CLOSE && req->stage != STAGE_CLOSE_DIRECT) {
+        if (req->stage == STAGE_OPEN && res >= 0) {
+            req->fd = res;
+        } else if (req->stage == STAGE_OPEN_DIRECT && res >= 0) {
+            req->open_succeeded = true;
+        } else if (req->stage == STAGE_OPEN_DIRFD && res >= 0) {
+            req->dir_fd = res;
+            req->owns_dir_fd = true;
+        } else if (req->stage == STAGE_OPEN_DEST && res >= 0) {
+            req->dest_fd = res;
+        }
+        CloseCopyPipes(req);
+        if (req->dest_fd >= 0) {
+            EnqueueAsyncClose(req->ctx, req->dest_fd);
+            req->dest_fd = -1;
+        }
+        req->saved_errno = ECANCELED;
+        req->failed_syscall = "cancel";
+        if (req->owns_descriptor && req->direct_slot >= 0) {
+            req->stage = STAGE_CLOSE_DIRECT;
+            ScheduleStage(req);
+        } else if (req->owns_descriptor && req->fd >= 0) {
+            req->stage = STAGE_CLOSE;
+            ScheduleStage(req);
+        } else {
+            finished_requests.push_back(req);
+        }
+        return;
+    }
+
     switch (req->stage) {
+        case STAGE_OPEN_DIRFD:        HandleStageOpenDirFd(req, res, finished_requests); break;
         case STAGE_OPEN_DIRECT:       HandleStageOpenDirect(req, res, finished_requests); break;
         case STAGE_OPEN:              HandleUnlinkedOpen(req, res, finished_requests); break;
         case STAGE_STATX:             HandleUnlinkedStatx(req, res, finished_requests); break;

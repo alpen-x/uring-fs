@@ -10,6 +10,7 @@ struct ShardChainSlot {
     BatchSyscallId err_sys = BATCH_SYS_OPEN;
     size_t io_bytes = 0;
     bool active = false;
+    struct open_how how{};
 };
 
 struct alignas(64) ShardWorker {
@@ -94,12 +95,28 @@ struct alignas(64) ShardWorker {
     }
 };
 
+static inline int OpenShardFallbackFd(
+    const ShardedBatchJob* job,
+    const char* target_path,
+    int eff_flags,
+    mode_t mode
+) {
+    if (job && job->use_openat2) {
+        struct open_how how{};
+        PopulateOpenHow(&how, eff_flags, mode, job->resolve_flags, false);
+        long ret = syscall(SYS_openat2, job->dir_fd, target_path, &how, sizeof(how));
+        return static_cast<int>(ret);
+    }
+    return open(target_path, eff_flags | O_CLOEXEC, mode);
+}
+
 static inline void FinishReadFallback(
+    const ShardedBatchJob* job,
     BatchFileItem& item,
     ShardSlab& slab,
     int32_t shard_id
 ) {
-    ScopedFd fd(open(item.path.c_str(), O_RDONLY | O_CLOEXEC));
+    ScopedFd fd(OpenShardFallbackFd(job, item.path.c_str(), O_RDONLY, 0));
     if (fd.fd < 0) {
         item.saved_errno = errno;
         item.syscall_id = BATCH_SYS_OPEN;
@@ -179,6 +196,7 @@ static inline void FinishReadFallback(
 }
 
 static inline void FinishWriteFallback(
+    const ShardedBatchJob* job,
     BatchFileItem& item,
     int open_flags,
     mode_t mode,
@@ -190,7 +208,7 @@ static inline void FinishWriteFallback(
     if (already_opened) {
         eff_flags &= ~(O_CREAT | O_EXCL | O_TRUNC);
     }
-    ScopedFd fd(open(item.path.c_str(), eff_flags | O_CLOEXEC, mode));
+    ScopedFd fd(OpenShardFallbackFd(job, item.path.c_str(), eff_flags, mode));
     if (fd.fd < 0) {
         item.saved_errno = errno;
         item.syscall_id = BATCH_SYS_OPEN;
