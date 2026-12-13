@@ -22,11 +22,8 @@ static void FlushSubmissions(RingContext* ctx) {
         return;
     }
     int ret = -EINTR;
-    for (int attempt = 0; attempt < 8; ++attempt) {
-        ret = io_uring_submit(&ctx->ring);
-        if (ret != -EINTR) {
-            break;
-        }
+    while ((ret = io_uring_submit(&ctx->ring)) == -EINTR) {
+        if (ctx->shutting_down) break;
     }
     if (ret >= 0) {
         ctx->stats.total_submit_syscalls++;
@@ -35,7 +32,7 @@ static void FlushSubmissions(RingContext* ctx) {
         } else {
             ctx->unsubmitted_sqes = 0;
         }
-    } else if (ret != -EBUSY) {
+    } else if (ret != -EBUSY && ret != -EAGAIN && ret != -EINTR) {
         ctx->unsubmitted_sqes = 0;
         DisarmPrepareHookIfNeeded(ctx);
     }
@@ -58,6 +55,7 @@ static void EnqueueAsyncClose(RingContext* ctx, int fd) {
         ctx->unsubmitted_sqes++;
         ctx->in_flight_sqes++;
         ctx->stats.total_sqes_prepared++;
+        ArmPrepareHookIfNeeded(ctx);
     } else {
         close(fd);
     }
@@ -88,6 +86,7 @@ static void EnqueueAsyncCloseDirect(RingContext* ctx, int slot) {
         ctx->unsubmitted_sqes++;
         ctx->in_flight_sqes++;
         ctx->stats.total_sqes_prepared++;
+        ArmPrepareHookIfNeeded(ctx);
     } else {
         int empty_fd = -1;
         io_uring_register_files_update(&ctx->ring, static_cast<unsigned>(slot), &empty_fd, 1);

@@ -249,7 +249,15 @@ static inline void HandleStageClose(
         req->saved_errno = -res;
         req->failed_syscall = "close";
     }
-    if (req->stage == STAGE_CLOSE_DIRECT) {
+    if (res == -ECANCELED) {
+        if (req->stage == STAGE_CLOSE_DIRECT && req->direct_slot >= 0) {
+            EnqueueAsyncCloseDirect(req->ctx, req->direct_slot);
+            req->direct_slot = -1;
+        } else if (req->fd >= 0) {
+            EnqueueAsyncClose(req->ctx, req->fd);
+            req->fd = -1;
+        }
+    } else if (req->stage == STAGE_CLOSE_DIRECT) {
         req->ctx->direct_slots.Free(req->direct_slot);
         req->direct_slot = -1;
     } else {

@@ -366,5 +366,12 @@ describe('uring-fs v1.5.0-C - Full POSIX Surface (Off-libuv & Batched rm)', () =
     ]);
     assert.ok(Buffer.isBuffer(bufs[0]) && Buffer.isBuffer(bufs[1]));
     assert.equal(bufs[0].toString('utf8'), f1);
+
+    // Closed handle EBADF on empty readv/writev and double close safety
+    const fhClosed = await uringFs.open(f1, 'r+');
+    await fhClosed.close();
+    await fhClosed.close();
+    await assert.rejects(() => fhClosed.readv([]), { code: 'EBADF' });
+    await assert.rejects(() => fhClosed.writev([]), { code: 'EBADF' });
   });
 });

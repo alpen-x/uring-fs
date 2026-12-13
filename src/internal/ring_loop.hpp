@@ -239,7 +239,11 @@ static void ProcessCompletions(RingContext* ctx) {
         }
     }
 
+    ctx->in_poll_callback = false;
     ResolveFinishedRequests(ctx, finished_requests);
+    if (ctx->shutting_down) {
+        return;
+    }
 
     DrainPendingQueue(ctx);
     FlushSubmissions(ctx);
@@ -251,7 +255,6 @@ static void ProcessCompletions(RingContext* ctx) {
     }
 
     UnrefEventLoopIfIdle(ctx);
-    ctx->in_poll_callback = false;
 }
 
 static void OnPollReadable(uv_poll_t* handle, int status, int events) {

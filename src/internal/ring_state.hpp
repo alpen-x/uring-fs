@@ -221,6 +221,9 @@ static inline bool AllocateReadBuffer(IORequest* req) {
         return true;
     }
     RingContext* ctx = req->ctx;
+    if (!ctx) {
+        return false;
+    }
     if (req->size <= ctx->default_optimistic_read_size && ctx->default_optimistic_read_size > 0) {
         req->buffer = ctx->optimistic_pool.Acquire(ctx->default_optimistic_read_size, ctx->default_optimistic_read_size);
         req->buffer_capacity = req->buffer ? ctx->default_optimistic_read_size : 0;
@@ -321,7 +324,8 @@ inline IORequest::~IORequest() {
         }
     }
     if (owns_descriptor) {
-        if (direct_slot >= 0 && ctx != nullptr && ctx->ring_supported && ctx->direct_slots.supported) {
+        if (direct_slot >= 0 && direct_slot < DIRECT_FD_TABLE_SIZE &&
+            ctx != nullptr && ctx->ring_supported && ctx->direct_slots.supported) {
             int empty_fd = -1;
             io_uring_register_files_update(&ctx->ring, static_cast<unsigned>(direct_slot), &empty_fd, 1);
             ctx->direct_slots.Free(direct_slot);
