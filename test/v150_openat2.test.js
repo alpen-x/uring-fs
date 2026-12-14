@@ -250,6 +250,38 @@ describe('uring-fs v1.5.0 - IORING_OP_OPENAT2 & RESOLVE_BENEATH Kernel Confineme
     }
   });
 
+  test('5b. resolve flags without BENEATH/IN_ROOT never run unconfined (Round-5 P1-2)', async () => {
+    const backends = [{}, { fallback: 'fs' }, { fallback: 'worker' }];
+    for (const opts of backends) {
+      for (const resolve of [0, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_XDEV]) {
+        for (const badPath of ['../outside/secret.txt', path.join(outsideDir, 'secret.txt'), 'escape_abs.txt']) {
+          await assert.rejects(
+            () => uringFs.readFileBeneath(sandboxDir, badPath, { ...opts, resolve }),
+            (err) => err.code === 'EXDEV',
+            `resolve=${resolve} ${JSON.stringify(opts)}: expected EXDEV on ${badPath}`
+          );
+        }
+      }
+      assert.equal(await uringFs.readFileBeneath(sandboxDir, 'a.txt', { ...opts, resolve: 0, encoding: 'utf8' }), 'inside-a');
+    }
+    await assert.rejects(
+      () => uringFs.readFiles(['../outside/secret.txt'], { beneath: sandboxDir, resolve: 0 }),
+      (err) => err.code === 'EXDEV'
+    );
+
+    // Direct native call bypassing lib/validators.js: C++ must enforce confinement itself.
+    const nativePath = path.join(__dirname, '..', 'build', 'Release', 'uring_fs.node');
+    if (fs.existsSync(nativePath)) {
+      const native = require(nativePath);
+      if (typeof native.isSupported === 'function' && native.isSupported()) {
+        await assert.rejects(
+          () => native.readFileBeneath(sandboxDir, path.join(outsideDir, 'secret.txt'), 0),
+          (err) => err.code === 'EXDEV'
+        );
+      }
+    }
+  });
+
   test('6. Lifecycle, validation, AbortSignal, and fault injection', async () => {
     const dirFh = await uringFs.open(sandboxDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
     await dirFh.close();

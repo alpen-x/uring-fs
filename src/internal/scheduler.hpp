@@ -24,7 +24,6 @@ static void InitLinkedChainSqes(
     RingContext* ctx = req->ctx;
     for (uint32_t i = 0; i < num_sqes; ++i) {
         out_sqes[i] = io_uring_get_sqe(&ctx->ring);
-        io_uring_sqe_set_data(out_sqes[i], req);
     }
 
     req->direct_slot = slot;
@@ -72,6 +71,15 @@ static void CommitLinkedSqes(RingContext* ctx, uint32_t num_sqes) {
     ArmPrepareHookIfNeeded(ctx);
 }
 
+// Stamps user_data only after every io_uring_prep_* call, so correctness never depends on
+// liburing's prep helpers leaving sqe->user_data untouched.
+static void CommitLinkedChain(IORequest* req, struct io_uring_sqe** sqes, uint32_t num_sqes) {
+    for (uint32_t i = 0; i < num_sqes; ++i) {
+        io_uring_sqe_set_data(sqes[i], req);
+    }
+    CommitLinkedSqes(req->ctx, num_sqes);
+}
+
 static LinkSchedResult TryScheduleLinkedWrite(IORequest* req) {
     if (req->size > MAX_IO_CHUNK) return LinkSchedResult::FallbackUnlinked;
     uint32_t needed = (req->size == 0)
@@ -93,7 +101,7 @@ static LinkSchedResult TryScheduleLinkedWrite(IORequest* req) {
         io_uring_prep_fsync(sqes[idx], req->direct_slot, req->fsync_flags);
         sqes[idx]->flags |= IOSQE_FIXED_FILE | IOSQE_IO_HARDLINK;
     }
-    CommitLinkedSqes(req->ctx, needed);
+    CommitLinkedChain(req, sqes, needed);
     return LinkSchedResult::Scheduled;
 }
 
@@ -110,7 +118,7 @@ static LinkSchedResult TryScheduleLinked3Sqe(
     }
     PrepSqeBody(sqes[1], req, mid_stage);
     sqes[1]->flags |= IOSQE_FIXED_FILE | IOSQE_IO_HARDLINK;
-    CommitLinkedSqes(req->ctx, 3);
+    CommitLinkedChain(req, sqes, 3);
     return LinkSchedResult::Scheduled;
 }
 
@@ -197,7 +205,7 @@ static LinkSchedResult TryScheduleLinkedReadAt(IORequest* req) {
     unsigned int chunk = req->size > 0 ? static_cast<unsigned int>(req->size) : 1;
     io_uring_prep_read(sqes[1], req->direct_slot, req->buffer, chunk, req->file_offset);
     sqes[1]->flags |= IOSQE_FIXED_FILE | IOSQE_IO_HARDLINK;
-    CommitLinkedSqes(ctx, 3);
+    CommitLinkedChain(req, sqes, 3);
     return LinkSchedResult::Scheduled;
 }
 
@@ -228,9 +236,12 @@ static bool TryScheduleLinkedReadPair2(IORequest* req) {
     return true;
 }
 
+static constexpr size_t MAX_LINKED_BATCH_SLICES = 30;
+static constexpr size_t MAX_LINKED_BATCH_SQES = MAX_LINKED_BATCH_SLICES + 2;
+
 static LinkSchedResult TryScheduleLinkedReadBatchAt(IORequest* req) {
     RingContext* ctx = req->ctx;
-    if (!ctx->direct_slots.supported || req->batch_slices.empty() || req->batch_slices.size() > 30) {
+    if (!ctx->direct_slots.supported || req->batch_slices.empty() || req->batch_slices.size() > MAX_LINKED_BATCH_SLICES) {
         return LinkSchedResult::FallbackUnlinked;
     }
     for (const auto& s : req->batch_slices) {
@@ -244,30 +255,33 @@ static LinkSchedResult TryScheduleLinkedReadBatchAt(IORequest* req) {
     if (slot < 0) {
         return LinkSchedResult::RetryLater;
     }
+    bool allocated_here[MAX_LINKED_BATCH_SLICES] = {};
     for (size_t i = 0; i < req->batch_slices.size(); ++i) {
-        if (req->batch_slices[i].buffer == nullptr) {
-            size_t alloc_sz = req->batch_slices[i].size > 0 ? req->batch_slices[i].size : 1;
-            req->batch_slices[i].buffer = static_cast<char*>(std::malloc(alloc_sz));
-            if (!req->batch_slices[i].buffer) {
-                for (size_t j = 0; j < i; ++j) {
-                    std::free(req->batch_slices[j].buffer);
-                    req->batch_slices[j].buffer = nullptr;
-                }
-                ctx->direct_slots.Free(slot);
-                req->saved_errno = ENOMEM;
-                req->failed_syscall = "read";
-                return LinkSchedResult::FatalOom;
-            }
+        if (req->batch_slices[i].buffer != nullptr) continue;
+        size_t alloc_sz = req->batch_slices[i].size > 0 ? req->batch_slices[i].size : 1;
+        req->batch_slices[i].buffer = static_cast<char*>(std::malloc(alloc_sz));
+        if (req->batch_slices[i].buffer) {
+            allocated_here[i] = true;
+            continue;
         }
+        for (size_t j = 0; j < i; ++j) {
+            if (!allocated_here[j]) continue;
+            std::free(req->batch_slices[j].buffer);
+            req->batch_slices[j].buffer = nullptr;
+        }
+        ctx->direct_slots.Free(slot);
+        req->saved_errno = ENOMEM;
+        req->failed_syscall = "read";
+        return LinkSchedResult::FatalOom;
     }
-    struct io_uring_sqe* sqes[32];
+    struct io_uring_sqe* sqes[MAX_LINKED_BATCH_SQES];
     InitLinkedChainSqes(req, needed, slot, req->open_flags, req->mode, sqes);
     for (size_t i = 0; i < req->batch_slices.size(); ++i) {
         unsigned int chunk = req->batch_slices[i].size > 0 ? static_cast<unsigned int>(req->batch_slices[i].size) : 1;
         io_uring_prep_read(sqes[1 + i], req->direct_slot, req->batch_slices[i].buffer, chunk, req->batch_slices[i].file_offset);
         sqes[1 + i]->flags |= IOSQE_FIXED_FILE | IOSQE_IO_HARDLINK;
     }
-    CommitLinkedSqes(ctx, needed);
+    CommitLinkedChain(req, sqes, needed);
     return LinkSchedResult::Scheduled;
 }
 
@@ -287,7 +301,7 @@ static LinkSchedResult TryScheduleLinkedWritev(IORequest* req) {
         io_uring_prep_fsync(sqes[2], req->direct_slot, req->fsync_flags);
         sqes[2]->flags |= IOSQE_FIXED_FILE | IOSQE_IO_HARDLINK;
     }
-    CommitLinkedSqes(req->ctx, needed);
+    CommitLinkedChain(req, sqes, needed);
     return LinkSchedResult::Scheduled;
 }
 

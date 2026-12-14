@@ -61,7 +61,7 @@ static inline bool ParseResolveFlagsArg(Napi::Env env, Napi::Value val, uint64_t
         Napi::RangeError::New(env, "The 'resolveFlags' argument must be >= 0").ThrowAsJavaScriptException();
         return false;
     }
-    *out = static_cast<uint64_t>(raw);
+    *out = EnforceResolveConfinement(static_cast<uint64_t>(raw));
     return true;
 }
 

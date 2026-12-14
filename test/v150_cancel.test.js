@@ -133,4 +133,30 @@ describe('uring-fs v1.5.0-D - True Kernel Cancellation (IORING_OP_ASYNC_CANCEL)'
     setTimeout(() => customAc.abort(), 10);
     await assert.rejects(() => pCustom, { name: 'AbortError' });
   });
+
+  test('5. worker.terminate() with in-flight io_uring I/O drains the ring before freeing buffers (Round-5 P1-1)', async () => {
+    const { Worker } = require('node:worker_threads');
+    const indexPath = path.join(__dirname, '..', 'index.js');
+    const src = `
+      const { parentPort, workerData } = require('node:worker_threads');
+      const uringFs = require(workerData.indexPath);
+      for (let i = 0; i < 64; i++) {
+        uringFs.readFile(workerData.bigFile).catch(() => {});
+        uringFs.writeFile(workerData.outBase + i, Buffer.alloc(256 * 1024, i)).catch(() => {});
+      }
+      parentPort.postMessage('started');
+    `;
+    for (let round = 0; round < 4; round++) {
+      const w = new Worker(src, { eval: true, workerData: { indexPath, bigFile, outBase: path.join(tmpDir, `term-${round}-`) } });
+      await new Promise((resolve, reject) => {
+        w.once('message', resolve);
+        w.once('error', reject);
+      });
+      const code = await w.terminate();
+      assert.equal(typeof code, 'number');
+    }
+    // Main-thread ring and heap stay healthy after repeated mid-flight worker teardown.
+    const data = await uringFs.readFile(bigFile);
+    assert.equal(Buffer.compare(data, bigPayload), 0);
+  });
 });

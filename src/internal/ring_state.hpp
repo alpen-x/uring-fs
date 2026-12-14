@@ -7,6 +7,7 @@
 #include <unordered_map>
 
 struct RingContext {
+    static constexpr int SHUTDOWN_DRAIN_TIMEOUT_MS = 250;
     struct io_uring ring = {};
     bool ring_supported = false;
     bool restrictions_enabled_config = true;
@@ -128,14 +129,21 @@ struct RingContext {
             CloseUvHandle(poll_handle);
             handles_initialized = false;
         }
+        bool ring_quiescent = true;
         if (ring_supported) {
+            ring_quiescent = DrainRingForShutdown(&ring, in_flight_sqes, SHUTDOWN_DRAIN_TIMEOUT_MS);
             io_uring_queue_exit(&ring);
             ring_supported = false;
         }
         pending_pair2_queue.clear();
         pending_queue.clear();
-        while (live_requests_head != nullptr) {
-            delete live_requests_head;
+        if (ring_quiescent) {
+            while (live_requests_head != nullptr) {
+                delete live_requests_head;
+            }
+        } else {
+            // The kernel may still write into request buffers: leak them deliberately instead of a UAF.
+            live_requests_head = nullptr;
         }
         cancel_map.clear();
         last_cancel_token = 0;

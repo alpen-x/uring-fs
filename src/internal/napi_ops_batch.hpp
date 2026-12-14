@@ -47,7 +47,7 @@ Napi::Value IsShardPoolAvailable(const Napi::CallbackInfo& info) {
     }
     job->dir_fd = dirFd;
     job->use_openat2 = true;
-    job->resolve_flags = static_cast<uint64_t>(rFlags);
+    job->resolve_flags = EnforceResolveConfinement(static_cast<uint64_t>(rFlags));
     return true;
 }
 
