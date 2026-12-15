@@ -101,10 +101,14 @@ Napi::Value ReadFilesBatchUring(const Napi::CallbackInfo& info) {
     }
     if (n == 0) {
         Napi::Array slabs = Napi::Array::New(env, SHARD_COUNT);
+        if (env.IsExceptionPending()) return env.Undefined();
         for (uint32_t s = 0; s < SHARD_COUNT; ++s) slabs.Set(s, env.Null());
         Napi::Object out = Napi::Object::New(env);
+        if (env.IsExceptionPending()) return env.Undefined();
+        Napi::Float64Array meta = Napi::Float64Array::New(env, 0);
+        if (env.IsExceptionPending()) return env.Undefined();
         out.Set("slabs", slabs);
-        out.Set("meta", Napi::Float64Array::New(env, 0));
+        out.Set("meta", meta);
         job->deferred.Resolve(out);
         return job->deferred.Promise();
     }
@@ -300,7 +304,9 @@ Napi::Value StatFilesBatchUring(const Napi::CallbackInfo& info) {
         return env.Null();
     }
     if (n == 0) {
-        job->deferred.Resolve(Napi::Float64Array::New(env, 0));
+        Napi::Float64Array empty = Napi::Float64Array::New(env, 0);
+        if (env.IsExceptionPending()) return env.Undefined();
+        job->deferred.Resolve(empty);
         return job->deferred.Promise();
     }
     job->items.resize(n);

@@ -322,6 +322,20 @@ describe('uring-fs v1.5.0 - IORING_OP_OPENAT2 & RESOLVE_BENEATH Kernel Confineme
     }
   });
 
+  test('5d. writeFiles({ beneath, atomic: true }) handles 300+ files without EMFILE and orders duplicate target paths (Round-7 P1-2/P1-3)', async () => {
+    const entries300 = Array.from({ length: 300 }, (_, i) => [`sub/f_${i}.txt`, `val-${i}`]);
+    await uringFs.writeFiles(entries300, { beneath: sandboxDir, atomic: true });
+    assert.equal(await uringFs.readFileBeneath(sandboxDir, 'sub/f_0.txt', 'utf8'), 'val-0');
+    assert.equal(await uringFs.readFileBeneath(sandboxDir, 'sub/f_150.txt', 'utf8'), 'val-150');
+    assert.equal(await uringFs.readFileBeneath(sandboxDir, 'sub/f_299.txt', 'utf8'), 'val-299');
+
+    await uringFs.writeFiles(
+      [['sub/dup.txt', 'first'], ['sub/dup.txt', 'second']],
+      { beneath: sandboxDir, atomic: true }
+    );
+    assert.equal(await uringFs.readFileBeneath(sandboxDir, 'sub/dup.txt', 'utf8'), 'second');
+  });
+
   test('6. Lifecycle, validation, AbortSignal, and fault injection', async () => {
     const dirFh = await uringFs.open(sandboxDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
     await dirFh.close();

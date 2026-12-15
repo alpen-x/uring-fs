@@ -51,6 +51,7 @@ static inline void RunRingItemBatch(
             if (stop_flag.load(std::memory_order_acquire)) break;
         }
         if (URING_UNLIKELY(sret < 0)) {
+            (void)DrainRingForShutdown(ring, in_flight, 250);
             int fatal_err = (sret == -EINTR) ? ECANCELED : -sret;
             for (uint32_t k = 0; k < SHARD_MAX_CHAINS; ++k) {
                 if (slot_active[k]) {

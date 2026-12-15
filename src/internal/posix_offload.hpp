@@ -293,15 +293,16 @@ static inline int MkdirRecursiveOnShard(
         *first_created = target;
         return 0;
     }
-    if (errno == EEXIST) {
+    int fast_err = errno;
+    if (fast_err == EEXIST || fast_err == EROFS || fast_err == EACCES || fast_err == EBUSY || fast_err == EISDIR) {
         struct stat st{};
         if (::stat(target.c_str(), &st) == 0) {
-            return S_ISDIR(st.st_mode) ? 0 : EEXIST;
+            return S_ISDIR(st.st_mode) ? 0 : fast_err;
         }
-        return (errno == ELOOP) ? ELOOP : EEXIST;
+        return (fast_err == EEXIST && errno == ELOOP) ? ELOOP : fast_err;
     }
-    if (errno != ENOENT) {
-        return errno;
+    if (fast_err != ENOENT) {
+        return fast_err;
     }
 
     size_t len = target.size();

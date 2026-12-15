@@ -31,6 +31,7 @@ static void InitLinkedChainSqes(
     req->pending_linked_cqes = num_sqes;
     req->linked_stage_index = 0;
     req->open_succeeded = false;
+    req->writev_completed = false;
     req->needs_retry = false;
     req->close_canceled = false;
 
@@ -156,6 +157,7 @@ static LinkSchedResult TryScheduleLinkedReadPair1(IORequest* req) {
     req->pending_linked_cqes = 2;
     req->linked_stage_index = 0;
     req->open_succeeded = false;
+    req->writev_completed = false;
     req->needs_retry = false;
     req->close_canceled = false;
 

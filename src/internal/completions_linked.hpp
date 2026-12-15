@@ -108,7 +108,9 @@ static inline void HandleLinkedWriteFile(
     if (req->open_succeeded && req->saved_errno == 0 && (req->needs_retry || req->offset < req->size)) {
         req->needs_retry = false;
         if (req->close_canceled) {
-            req->stage = STAGE_WRITE;
+            req->stage = (req->offset >= req->size)
+                ? (req->flush_after_write ? STAGE_FSYNC : STAGE_CLOSE_DIRECT)
+                : STAGE_WRITE;
             ScheduleStage(req);
         } else {
             req->open_flags = O_WRONLY | (req->open_flags & (O_APPEND | O_SYNC | O_DSYNC));
@@ -398,6 +400,9 @@ static inline void HandleLinkedSimpleOp(
             ClassifyLinkedMiddleError(req, res, syscall);
         } else if (req->op == OP_READV || req->op == OP_WRITEV) {
             req->size = static_cast<size_t>(res);
+            if (req->op == OP_WRITEV) {
+                req->writev_completed = true;
+            }
         }
     } else if (req->op == OP_WRITEV && req->flush_after_write && cqe_idx == 2) {
         if (res < 0) {

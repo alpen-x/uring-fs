@@ -366,56 +366,6 @@ inline void ProbeDisallowedOpcodeIdle(struct io_uring* r, bool* out_restricted, 
     if (out_errno) *out_errno = res;
 }
 
-// Teardown guard: io_uring_queue_exit() tears the kernel context down asynchronously, so io-wq workers
-// may still DMA into user buffers after close(). Submits every pending SQE plus an ASYNC_CANCEL(ANY),
-// then reaps CQEs until all `in_flight` completions arrived or `timeout_ms` elapsed.
-// Returns true only when the ring is fully quiescent and request buffers are safe to free.
-inline bool DrainRingForShutdown(struct io_uring* r, uint32_t in_flight, int timeout_ms) {
-    if (!r || in_flight == 0) return true;
-    static constexpr __u64 SHUTDOWN_CANCEL_TAG = ~0ULL;
-    struct io_uring_sqe* sqe = io_uring_get_sqe(r);
-    if (!sqe) {
-        io_uring_submit(r);
-        sqe = io_uring_get_sqe(r);
-    }
-    uint32_t expected = in_flight;
-    if (sqe) {
-        io_uring_prep_cancel64(sqe, 0, IORING_ASYNC_CANCEL_ANY);
-        io_uring_sqe_set_data64(sqe, SHUTDOWN_CANCEL_TAG);
-        expected++;
-    }
-    int sret;
-    do {
-        sret = io_uring_submit(r);
-    } while (sret == -EINTR);
-    if (sret < 0) return false;
-
-    struct timespec now{};
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    const int64_t deadline_ns = static_cast<int64_t>(now.tv_sec) * 1000000000LL + now.tv_nsec +
-        static_cast<int64_t>(timeout_ms) * 1000000LL;
-    while (expected > 0) {
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        int64_t left_ns = deadline_ns - (static_cast<int64_t>(now.tv_sec) * 1000000000LL + now.tv_nsec);
-        if (left_ns <= 0) return false;
-        struct __kernel_timespec ts{};
-        ts.tv_sec = left_ns / 1000000000LL;
-        ts.tv_nsec = left_ns % 1000000000LL;
-        struct io_uring_cqe* cqe = nullptr;
-        int wret = io_uring_wait_cqe_timeout(r, &cqe, &ts);
-        if (wret == -EINTR) continue;
-        if (wret < 0 || cqe == nullptr) return false;
-        unsigned head = 0;
-        unsigned seen = 0;
-        io_uring_for_each_cqe(r, head, cqe) {
-            seen++;
-        }
-        io_uring_cq_advance(r, seen);
-        expected = (seen >= expected) ? 0U : (expected - seen);
-    }
-    return true;
-}
-
 inline bool RingHasCqOverflow(const struct io_uring* r) {
     if (!r || !r->sq.kflags) {
         return false;

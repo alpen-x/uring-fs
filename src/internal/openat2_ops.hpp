@@ -1,6 +1,8 @@
 #ifndef URING_FS_INTERNAL_OPENAT2_OPS_HPP
 #define URING_FS_INTERNAL_OPENAT2_OPS_HPP
 
+#include <cmath>
+#include <limits>
 #include "napi_ops_path.hpp"
 
 static inline bool ParseDirRootArg(
@@ -10,12 +12,13 @@ static inline bool ParseDirRootArg(
     std::string* out_dir_path
 ) {
     if (rootVal.IsNumber()) {
-        int32_t fd = rootVal.As<Napi::Number>().Int32Value();
-        if (fd < 0) {
-            Napi::RangeError::New(env, "The 'rootDirFd' argument must be >= 0").ThrowAsJavaScriptException();
+        double d = rootVal.As<Napi::Number>().DoubleValue();
+        if (!std::isfinite(d) || std::trunc(d) != d || d < 0.0 ||
+            d > static_cast<double>(std::numeric_limits<int32_t>::max())) {
+            Napi::RangeError::New(env, "The 'rootDirFd' argument must be a non-negative 32-bit integer").ThrowAsJavaScriptException();
             return false;
         }
-        *out_dir_fd = fd;
+        *out_dir_fd = static_cast<int>(d);
         out_dir_path->clear();
         return true;
     }
@@ -56,12 +59,12 @@ static inline bool ParseResolveFlagsArg(Napi::Env env, Napi::Value val, uint64_t
         Napi::TypeError::New(env, "The 'resolveFlags' argument must be a number").ThrowAsJavaScriptException();
         return false;
     }
-    int64_t raw = val.As<Napi::Number>().Int64Value();
-    if (raw < 0) {
-        Napi::RangeError::New(env, "The 'resolveFlags' argument must be >= 0").ThrowAsJavaScriptException();
+    double d = val.As<Napi::Number>().DoubleValue();
+    if (!std::isfinite(d) || std::trunc(d) != d || d < 0.0 || d > 9007199254740991.0) {
+        Napi::RangeError::New(env, "The 'resolveFlags' argument must be a non-negative safe integer").ThrowAsJavaScriptException();
         return false;
     }
-    *out = EnforceResolveConfinement(static_cast<uint64_t>(raw));
+    *out = EnforceResolveConfinement(static_cast<uint64_t>(d));
     return true;
 }
 

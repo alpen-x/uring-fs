@@ -27,6 +27,10 @@ static inline int OpenSubdirBeneathNoSymlinks(int root_dfd, const std::string& r
     if (fd >= 0 || errno != ENOSYS) {
         return static_cast<int>(fd);
     }
+    if (!rel_path.empty() && rel_path[0] == '/') {
+        errno = EXDEV;
+        return -1;
+    }
     int cur = fcntl(root_dfd, F_DUPFD_CLOEXEC, 0);
     if (cur < 0) return -1;
     size_t start = 0;

@@ -83,6 +83,7 @@ static inline void RunShardStatxOpenat2(
                 if (stop_flag.load(std::memory_order_acquire)) break;
             }
             if (sret < 0) {
+                (void)DrainRingForShutdown(&w.ring, rem, 250);
                 int fatal_err = (sret == -EINTR) ? ECANCELED : -sret;
                 for (size_t k = 0; k < wave; ++k) {
                     if (opened_fds[k] >= 0) {
@@ -94,9 +95,10 @@ static inline void RunShardStatxOpenat2(
                         PackStatErrorToDoubles(fatal_err, BATCH_SYS_OPENAT2, dst);
                     }
                 }
-                job->total_sqes.fetch_add(sqes, std::memory_order_relaxed);
-                job->total_submits.fetch_add(submits, std::memory_order_relaxed);
-                job->total_cqes.fetch_add(cqes, std::memory_order_relaxed);
+                for (size_t rem_pos = base + wave; rem_pos < total; ++rem_pos) {
+                    PackStatErrorToDoubles(fatal_err, BATCH_SYS_OPENAT2, &job->stat_packed[my_indices[rem_pos] * STAT_PACKED_STRIDE]);
+                }
+                job->AddRingMetrics(sqes, submits, cqes);
                 return;
             }
             submits++;
@@ -111,6 +113,8 @@ static inline void RunShardStatxOpenat2(
                 int res = cqe->res;
                 if (res >= 0) {
                     opened_fds[k] = res;
+                } else if (IsRetryableRingErrno(-res)) {
+                    FinishStatxFallback(job, job->items[my_indices[base + k]], &job->stat_packed[my_indices[base + k] * STAT_PACKED_STRIDE]);
                 } else {
                     PackStatErrorToDoubles(-res, BATCH_SYS_OPENAT2, &job->stat_packed[my_indices[base + k] * STAT_PACKED_STRIDE]);
                 }
@@ -152,6 +156,7 @@ static inline void RunShardStatxOpenat2(
                 if (stop_flag.load(std::memory_order_acquire)) break;
             }
             if (sret < 0) {
+                (void)DrainRingForShutdown(&w.ring, rem, 250);
                 int fatal_err = (sret == -EINTR) ? ECANCELED : -sret;
                 for (size_t k = 0; k < wave; ++k) {
                     if (opened_fds[k] >= 0) {
@@ -163,7 +168,11 @@ static inline void RunShardStatxOpenat2(
                         PackStatErrorToDoubles(fatal_err, BATCH_SYS_FSTAT, dst);
                     }
                 }
-                break;
+                for (size_t rem_pos = base + wave; rem_pos < total; ++rem_pos) {
+                    PackStatErrorToDoubles(fatal_err, BATCH_SYS_OPENAT2, &job->stat_packed[my_indices[rem_pos] * STAT_PACKED_STRIDE]);
+                }
+                job->AddRingMetrics(sqes, submits, cqes);
+                return;
             }
             submits++;
             struct io_uring_cqe* cqe = nullptr;

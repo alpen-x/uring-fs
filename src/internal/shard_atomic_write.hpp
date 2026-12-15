@@ -1,6 +1,8 @@
 #ifndef URING_FS_INTERNAL_SHARD_ATOMIC_WRITE_HPP
 #define URING_FS_INTERNAL_SHARD_ATOMIC_WRITE_HPP
 
+#include <set>
+#include <unordered_map>
 #include "shard_ring_batch.hpp"
 
 static inline std::string MakeTempBasename(uint32_t shard_id, uint64_t seq) {
@@ -34,6 +36,7 @@ static inline bool PrepareBeneathAtomicParent(
     uint64_t resolve_flags,
     std::string_view orig_path,
     std::vector<ScopedFd>& owned_fds,
+    std::unordered_map<std::string, int>& parent_fd_cache,
     int* out_parent_fd,
     std::string* out_base_name,
     int* out_errno,
@@ -71,6 +74,13 @@ static inline bool PrepareBeneathAtomicParent(
         return true;
     }
 
+    auto cached = parent_fd_cache.find(parent_rel);
+    if (cached != parent_fd_cache.end()) {
+        *out_parent_fd = cached->second;
+        *out_base_name = std::string(base);
+        return true;
+    }
+
     struct open_how how{};
     PopulateOpenHow(&how, O_RDONLY | O_DIRECTORY | O_PATH, 0, resolve_flags, false);
     long fd = -1;
@@ -83,7 +93,9 @@ static inline bool PrepareBeneathAtomicParent(
         return false;
     }
     owned_fds.emplace_back(static_cast<int>(fd));
-    *out_parent_fd = owned_fds.back().fd;
+    int pfd = owned_fds.back().fd;
+    parent_fd_cache.emplace(std::move(parent_rel), pfd);
+    *out_parent_fd = pfd;
     *out_base_name = std::string(base);
     return true;
 }
@@ -108,7 +120,18 @@ static inline void RenameAtomicBatchOnRing(
         }
     };
 
-    if (!w.ring_ok) {
+    bool has_dups = false;
+    if (entries.size() > 1) {
+        std::set<std::pair<int, std::string_view>> seen;
+        for (const auto& e : entries) {
+            if (!seen.emplace(e.dir_fd, std::string_view(e.target_path)).second) {
+                has_dups = true;
+                break;
+            }
+        }
+    }
+
+    if (!w.ring_ok || has_dups) {
         for (const auto& e : entries) {
             rename_fallback(e);
         }

@@ -93,6 +93,7 @@ static inline void RunShardRead(uint32_t shard_id, ShardWorker& w, ShardedBatchJ
             if (stop_flag.load(std::memory_order_acquire)) break;
         }
         if (sret < 0) {
+            (void)DrainRingForShutdown(&w.ring, in_flight_cqes, 250);
             int fatal_err = (sret == -EINTR) ? ECANCELED : -sret;
             for (uint32_t k = 0; k < max_chains; ++k) {
                 if (slots[k].active) {
@@ -322,6 +323,7 @@ static inline void RunShardWriteCore(
             if (stop_flag.load(std::memory_order_acquire)) break;
         }
         if (sret < 0) {
+            (void)DrainRingForShutdown(&w.ring, in_flight_cqes, 250);
             int fatal_err = (sret == -EINTR) ? ECANCELED : -sret;
             for (uint32_t k = 0; k < SHARD_MAX_CHAINS; ++k) {
                 if (slots[k].active) {
@@ -422,77 +424,91 @@ static inline void RunShardWrite(uint32_t shard_id, ShardWorker& w, ShardedBatch
         return;
     }
 
+    static constexpr size_t MAX_ATOMIC_WAVE_FDS = 256;
     static std::atomic<uint64_t> g_atomic_seq{0};
-    size_t count = my_indices.size();
+    size_t total = my_indices.size();
     std::vector<ScopedFd> owned_parent_fds;
-    std::vector<std::string> orig_paths(count);
-    std::vector<std::string> tmp_paths(count);
-    std::vector<std::string> rename_targets(count);
-    std::vector<int> item_dir_fds(count, job->dir_fd);
-    std::vector<bool> item_active(count, false);
-    std::vector<size_t> active_indices;
-    active_indices.reserve(count);
+    std::unordered_map<std::string, int> parent_fd_cache;
 
-    for (size_t k = 0; k < count; ++k) {
-        size_t idx = my_indices[k];
-        orig_paths[k] = std::move(job->items[idx].path);
-        uint64_t seq = g_atomic_seq.fetch_add(1, std::memory_order_relaxed);
-        if (job->use_openat2) {
-            int parent_fd = -1;
-            std::string base_name;
-            int prep_err = 0;
-            BatchSyscallId prep_sys = BATCH_SYS_OPENAT2;
-            if (!PrepareBeneathAtomicParent(
-                    job->dir_fd,
-                    job->resolve_flags,
-                    orig_paths[k],
-                    owned_parent_fds,
-                    &parent_fd,
-                    &base_name,
-                    &prep_err,
-                    &prep_sys
-                )) {
-                job->items[idx].saved_errno = prep_err;
-                job->items[idx].syscall_id = prep_sys;
-                job->items[idx].path = std::move(orig_paths[k]);
-                continue;
+    size_t pos = 0;
+    while (pos < total) {
+        owned_parent_fds.clear();
+        parent_fd_cache.clear();
+        std::vector<std::string> orig_paths;
+        std::vector<std::string> tmp_paths;
+        std::vector<std::string> rename_targets;
+        std::vector<int> item_dir_fds;
+        std::vector<size_t> active_indices;
+
+        while (pos < total) {
+            if (job->use_openat2 && owned_parent_fds.size() >= MAX_ATOMIC_WAVE_FDS) {
+                break;
             }
-            item_dir_fds[k] = parent_fd;
-            job->items[idx].override_dir_fd = parent_fd;
-            tmp_paths[k] = MakeTempBasename(shard_id, seq);
-            job->items[idx].path = tmp_paths[k];
-            rename_targets[k] = std::move(base_name);
-        } else {
-            tmp_paths[k] = MakeIntraDirTempPath(orig_paths[k], shard_id, seq);
-            job->items[idx].path = tmp_paths[k];
-            rename_targets[k] = orig_paths[k];
+            size_t idx = my_indices[pos++];
+            std::string orig = std::move(job->items[idx].path);
+            uint64_t seq = g_atomic_seq.fetch_add(1, std::memory_order_relaxed);
+            if (job->use_openat2) {
+                int parent_fd = -1;
+                std::string base_name;
+                int prep_err = 0;
+                BatchSyscallId prep_sys = BATCH_SYS_OPENAT2;
+                if (!PrepareBeneathAtomicParent(
+                        job->dir_fd,
+                        job->resolve_flags,
+                        orig,
+                        owned_parent_fds,
+                        parent_fd_cache,
+                        &parent_fd,
+                        &base_name,
+                        &prep_err,
+                        &prep_sys
+                    )) {
+                    job->items[idx].saved_errno = prep_err;
+                    job->items[idx].syscall_id = prep_sys;
+                    job->items[idx].path = std::move(orig);
+                    continue;
+                }
+                item_dir_fds.push_back(parent_fd);
+                job->items[idx].override_dir_fd = parent_fd;
+                std::string tmp = MakeTempBasename(shard_id, seq);
+                job->items[idx].path = tmp;
+                tmp_paths.push_back(std::move(tmp));
+                rename_targets.push_back(std::move(base_name));
+            } else {
+                item_dir_fds.push_back(job->dir_fd);
+                std::string tmp = MakeIntraDirTempPath(orig, shard_id, seq);
+                job->items[idx].path = tmp;
+                tmp_paths.push_back(std::move(tmp));
+                rename_targets.push_back(orig);
+            }
+            orig_paths.push_back(std::move(orig));
+            active_indices.push_back(idx);
         }
-        item_active[k] = true;
-        active_indices.push_back(idx);
-    }
 
-    RunShardWriteCore(shard_id, w, job, active_indices, O_WRONLY | O_CREAT | O_EXCL, stop_flag);
+        if (active_indices.empty()) continue;
 
-    std::vector<AtomicRenameEntry> rename_entries;
-    rename_entries.reserve(active_indices.size());
-    for (size_t k = 0; k < count; ++k) {
-        if (!item_active[k]) continue;
-        size_t idx = my_indices[k];
-        job->items[idx].path = std::move(orig_paths[k]);
-        job->items[idx].override_dir_fd = -1;
-        if (job->items[idx].saved_errno == 0) {
-            rename_entries.push_back(AtomicRenameEntry{
-                idx,
-                item_dir_fds[k],
-                std::move(tmp_paths[k]),
-                std::move(rename_targets[k]),
-            });
-        } else {
-            CleanupAtomicTempFile(item_dir_fds[k], tmp_paths[k]);
+        RunShardWriteCore(shard_id, w, job, active_indices, O_WRONLY | O_CREAT | O_EXCL, stop_flag);
+
+        std::vector<AtomicRenameEntry> rename_entries;
+        rename_entries.reserve(active_indices.size());
+        for (size_t k = 0; k < active_indices.size(); ++k) {
+            size_t idx = active_indices[k];
+            job->items[idx].path = std::move(orig_paths[k]);
+            job->items[idx].override_dir_fd = -1;
+            if (job->items[idx].saved_errno == 0) {
+                rename_entries.push_back(AtomicRenameEntry{
+                    idx,
+                    item_dir_fds[k],
+                    std::move(tmp_paths[k]),
+                    std::move(rename_targets[k]),
+                });
+            } else {
+                CleanupAtomicTempFile(item_dir_fds[k], tmp_paths[k]);
+            }
         }
-    }
 
-    RenameAtomicBatchOnRing(w, job, rename_entries, stop_flag);
+        RenameAtomicBatchOnRing(w, job, rename_entries, stop_flag);
+    }
 }
 
 #endif // URING_FS_INTERNAL_SHARD_OPS_HPP

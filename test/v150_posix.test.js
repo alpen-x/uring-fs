@@ -400,6 +400,7 @@ describe('uring-fs v1.5.0-C - Full POSIX Surface (Off-libuv & Batched rm)', () =
       const firstCreated = await uringFs.mkdir(leaf, { recursive: true });
       assert.equal(firstCreated, path.join(writableChild, 'deep'));
       assert.equal((await uringFs.stat(leaf)).isDirectory(), true);
+      assert.equal(await uringFs.mkdir(roAnc, { recursive: true }), undefined);
     } finally {
       await fsPromises.chmod(roAnc, 0o755);
     }
@@ -412,6 +413,7 @@ describe('uring-fs v1.5.0-C - Full POSIX Surface (Off-libuv & Batched rm)', () =
         for (const fn of ['truncate', 'readlink', 'realpath', 'mkdtemp', 'rm', 'mkdirRecursive']) {
           assert.throws(() => native[fn](), TypeError, `${fn}() with 0 args must throw TypeError`);
         }
+        assert.throws(() => native.readFileBeneath(NaN, 'a.txt'), RangeError);
         if (typeof native.isShardPoolAvailable === 'function' && native.isShardPoolAvailable()) {
           assert.throws(() => native.readFilesBatch([], 0, NaN, 0), RangeError);
           const emptyRead = await native.readFilesBatch([]);

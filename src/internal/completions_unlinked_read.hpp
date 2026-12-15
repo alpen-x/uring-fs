@@ -110,7 +110,7 @@ static inline void HandleUnlinkedOpen(
             ScheduleStage(req);
             break;
         case OP_WRITE_FILE:
-            req->stage = (req->size == 0)
+            req->stage = (req->offset >= req->size)
                 ? (req->flush_after_write ? STAGE_FSYNC : STAGE_CLOSE)
                 : STAGE_WRITE;
             ScheduleStage(req);
@@ -146,7 +146,7 @@ static inline void HandleUnlinkedOpen(
             ScheduleStage(req);
             break;
         case OP_WRITEV:
-            req->stage = STAGE_WRITEV;
+            req->stage = (req->writev_completed && req->flush_after_write) ? STAGE_FSYNC : STAGE_WRITEV;
             ScheduleStage(req);
             break;
         case OP_FALLOCATE:
