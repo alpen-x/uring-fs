@@ -373,4 +373,98 @@ describe('uring-fs v1.5.0 - IORING_OP_OPENAT2 & RESOLVE_BENEATH Kernel Confineme
       }
     }
   });
+
+  test('7. Round-7 JS hardening: atomic beneath empty/dot/trailing-slash, CustomProvider, fallback confinement, and dirFh AbortSignal', async () => {
+    // A. writeFiles({ beneath, atomic: true }) rejects '', '.', 'sub/..' with ENOENT/EISDIR and creates zero .uring-tmp-* in parent tmpDir
+    for (const opts of [{}, { fallback: 'fs' }]) {
+      await assert.rejects(
+        () => uringFs.writeFiles([['', 'x']], { ...opts, beneath: sandboxDir, atomic: true }),
+        (err) => err.code === 'ENOENT' || err.code === 'EISDIR'
+      );
+      for (const dotPath of ['.', 'sub/..', 'sub/']) {
+        await assert.rejects(
+          () => uringFs.writeFiles([[dotPath, 'x']], { ...opts, beneath: sandboxDir, atomic: true }),
+          (err) => err.code === 'EISDIR' || err.code === 'ENOENT' || err.code === 'EXDEV'
+        );
+      }
+    }
+    const parentEntries = fs.readdirSync(tmpDir);
+    assert.equal(parentEntries.some((n) => n.startsWith('.uring-tmp-')), false);
+
+    // B. CustomProvider with writeFiles({ beneath, atomic: true })
+    let providerWrites = 0;
+    let providerRenames = 0;
+    const customProvider = {
+      readFile: (p) => fsPromises.readFile(p),
+      stat: (p) => fsPromises.stat(p),
+      lstat: (p) => fsPromises.lstat(p),
+      realpath: (p) => fsPromises.realpath(p),
+      readlink: (p) => fsPromises.readlink(p),
+      writeFile: async (p, data, o) => {
+        providerWrites++;
+        return fsPromises.writeFile(p, data, o);
+      },
+      rename: async (o, d) => {
+        providerRenames++;
+        return fsPromises.rename(o, d);
+      },
+      unlink: (p) => fsPromises.unlink(p),
+    };
+    await uringFs.writeFiles([['sub/provider_atomic.txt', 'via-provider']], {
+      beneath: sandboxDir,
+      atomic: true,
+      fallback: customProvider,
+    });
+    assert.equal(providerWrites, 1);
+    assert.equal(providerRenames, 1);
+    assert.equal(await uringFs.readFileBeneath(sandboxDir, 'sub/provider_atomic.txt', 'utf8'), 'via-provider');
+
+    // C. Fallback confinement edge cases
+    await assert.rejects(
+      () => uringFs.lstatBeneath(sandboxDir, 'escape_dir/', { fallback: 'fs' }),
+      (err) => err.code === 'EXDEV'
+    );
+    await assert.rejects(
+      () => uringFs.readFileBeneath(sandboxDir, 'a.txt/', { fallback: 'fs' }),
+      (err) => err.code === 'ENOTDIR'
+    );
+    await assert.rejects(
+      () => uringFs.readFileBeneath(sandboxDir, 'a.txt/../b.txt', { fallback: 'fs' }),
+      (err) => err.code === 'ENOTDIR'
+    );
+    await assert.rejects(
+      () => uringFs.readFileBeneath(sandboxDir, '', { fallback: 'fs' }),
+      (err) => err.code === 'ENOENT'
+    );
+    await assert.rejects(
+      () => uringFs.readFileBeneath(sandboxDir, 'a.txt', { resolve: uringFs.RESOLVE_BENEATH | uringFs.RESOLVE_IN_ROOT }),
+      (err) => err.code === 'EINVAL'
+    );
+
+    // D. openBeneath / readFileBeneath with dirFh + AbortSignal
+    const dirFh = await uringFs.open(sandboxDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+    try {
+      const preAc = new AbortController();
+      preAc.abort();
+      await assert.rejects(
+        () => uringFs.openBeneath(dirFh, 'a.txt', 'r', 0o666, { signal: preAc.signal }),
+        { code: 'ABORT_ERR' }
+      );
+      await assert.rejects(
+        () => uringFs.readFileBeneath(dirFh, 'a.txt', { signal: preAc.signal }),
+        { code: 'ABORT_ERR' }
+      );
+
+      const okFh = await uringFs.openBeneath(dirFh, 'a.txt', 'r', 0o666, { signal: new AbortController().signal });
+      try {
+        const buf = Buffer.alloc(8);
+        const { bytesRead } = await okFh.read(buf, 0, 8, 0);
+        assert.equal(buf.subarray(0, bytesRead).toString('utf8'), 'inside-a');
+      } finally {
+        await okFh.close();
+      }
+    } finally {
+      await dirFh.close();
+    }
+  });
 });

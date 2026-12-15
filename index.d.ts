@@ -190,6 +190,7 @@ export class UringFileHandle {
     advice: number
   ): Promise<void>;
 
+  stat(options: UringStatOptions & { bigint: true }): Promise<UringBigIntStats>;
   stat(options?: UringStatOptions): Promise<UringStats>;
 
   truncate(len?: number): Promise<void>;
@@ -362,6 +363,39 @@ export class UringStats {
   isSocket(): boolean;
 }
 
+export interface UringBigIntStats {
+  readonly dev: bigint;
+  readonly rdev: bigint;
+  readonly size: bigint;
+  readonly mode: bigint;
+  readonly uid: bigint;
+  readonly gid: bigint;
+  readonly ino: bigint;
+  readonly nlink: bigint;
+  readonly blksize: bigint;
+  readonly blocks: bigint;
+  readonly atimeMs: bigint;
+  readonly mtimeMs: bigint;
+  readonly ctimeMs: bigint;
+  readonly birthtimeMs: bigint;
+  readonly atimeNs: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+  readonly birthtimeNs: bigint;
+  readonly atime: Date;
+  readonly mtime: Date;
+  readonly ctime: Date;
+  readonly birthtime: Date;
+
+  isFile(): boolean;
+  isDirectory(): boolean;
+  isSymbolicLink(): boolean;
+  isBlockDevice(): boolean;
+  isCharacterDevice(): boolean;
+  isFIFO(): boolean;
+  isSocket(): boolean;
+}
+
 export function readFile(
   path: PathLike,
   options?: { encoding?: null; signal?: AbortSignal; strict?: boolean; fallback?: FallbackStrategy; optimisticReadSize?: number } | null
@@ -383,7 +417,7 @@ export function readFile(
  */
 export function readFiles(
   paths: PathLike[],
-  options?: { encoding?: null; signal?: AbortSignal; strict?: boolean; fallback?: FallbackStrategy; optimisticReadSize?: number; sharedSlab?: boolean } | null
+  options?: { encoding?: null; signal?: AbortSignal; strict?: boolean; fallback?: FallbackStrategy; optimisticReadSize?: number; sharedSlab?: boolean; beneath?: PathLike | UringFileHandle; resolve?: number } | null
 ): Promise<Buffer[]>;
 /**
  * Batch-reads multiple files using the 4-shard C++ `io_uring` pool (with contiguous shard partitioning).
@@ -393,7 +427,7 @@ export function readFiles(
  */
 export function readFiles(
   paths: PathLike[],
-  options: BufferEncoding | { encoding: BufferEncoding; signal?: AbortSignal; strict?: boolean; fallback?: FallbackStrategy; optimisticReadSize?: number; sharedSlab?: boolean }
+  options: BufferEncoding | { encoding: BufferEncoding; signal?: AbortSignal; strict?: boolean; fallback?: FallbackStrategy; optimisticReadSize?: number; sharedSlab?: boolean; beneath?: PathLike | UringFileHandle; resolve?: number }
 ): Promise<string[]>;
 /**
  * Batch-reads multiple files using the 4-shard C++ `io_uring` pool (with contiguous shard partitioning).
@@ -403,7 +437,7 @@ export function readFiles(
  */
 export function readFiles(
   paths: PathLike[],
-  options?: BufferEncoding | (UringReadOptions & { sharedSlab?: boolean }) | null
+  options?: BufferEncoding | (UringReadOptions & { sharedSlab?: boolean; beneath?: PathLike | UringFileHandle; resolve?: number }) | null
 ): Promise<Array<Buffer | string>>;
 
 export function readAt(
@@ -433,7 +467,7 @@ export function writeFile(
 
 export function writeFiles(
   entries: Array<{ path: PathLike; data: string | Buffer | NodeJS.ArrayBufferView } | [PathLike, string | Buffer | NodeJS.ArrayBufferView]>,
-  options?: BufferEncoding | UringWriteOptions | null
+  options?: BufferEncoding | (UringWriteOptions & { beneath?: PathLike | UringFileHandle; resolve?: number }) | null
 ): Promise<void>;
 
 export function appendFile(
@@ -486,10 +520,57 @@ export class UringDirent<NameT extends string | Buffer = string> {
   isSocket(): boolean;
 }
 
+export interface UringBigIntStats {
+  readonly dev: bigint;
+  readonly rdev: bigint;
+  readonly size: bigint;
+  readonly mode: bigint;
+  readonly uid: bigint;
+  readonly gid: bigint;
+  readonly ino: bigint;
+  readonly nlink: bigint;
+  readonly blksize: bigint;
+  readonly blocks: bigint;
+  readonly atimeMs: bigint;
+  readonly mtimeMs: bigint;
+  readonly ctimeMs: bigint;
+  readonly birthtimeMs: bigint;
+  readonly atimeNs: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+  readonly birthtimeNs: bigint;
+  readonly atime: Date;
+  readonly mtime: Date;
+  readonly ctime: Date;
+  readonly birthtime: Date;
+
+  isFile(): boolean;
+  isDirectory(): boolean;
+  isSymbolicLink(): boolean;
+  isBlockDevice(): boolean;
+  isCharacterDevice(): boolean;
+  isFIFO(): boolean;
+  isSocket(): boolean;
+}
+
+export function stat(path: PathLike, options: UringStatOptions & { bigint: true }): Promise<UringBigIntStats>;
 export function stat(path: PathLike, options?: UringStatOptions): Promise<UringStats>;
 
+export function lstat(path: PathLike, options: UringStatOptions & { bigint: true }): Promise<UringBigIntStats>;
 export function lstat(path: PathLike, options?: UringStatOptions): Promise<UringStats>;
 
+export function statFiles(
+  paths: PathLike[],
+  options: UringBatchStatOptions & { bigint: true; throwOnError?: true }
+): Promise<UringBigIntStats[]>;
+export function statFiles(
+  paths: PathLike[],
+  options: UringBatchStatOptions & { bigint: true; throwOnError: false }
+): Promise<Array<UringBigIntStats | null>>;
+export function statFiles(
+  paths: PathLike[],
+  options: UringBatchStatOptions & { bigint: true }
+): Promise<Array<UringBigIntStats | null>>;
 export function statFiles(
   paths: PathLike[],
   options?: UringBatchStatOptions & { throwOnError?: true }
@@ -503,6 +584,18 @@ export function statFiles(
   options?: UringBatchStatOptions
 ): Promise<Array<UringStats | null>>;
 
+export function lstatFiles(
+  paths: PathLike[],
+  options: UringBatchStatOptions & { bigint: true; throwOnError?: true }
+): Promise<UringBigIntStats[]>;
+export function lstatFiles(
+  paths: PathLike[],
+  options: UringBatchStatOptions & { bigint: true; throwOnError: false }
+): Promise<Array<UringBigIntStats | null>>;
+export function lstatFiles(
+  paths: PathLike[],
+  options: UringBatchStatOptions & { bigint: true }
+): Promise<Array<UringBigIntStats | null>>;
 export function lstatFiles(
   paths: PathLike[],
   options?: UringBatchStatOptions & { throwOnError?: true }
@@ -756,9 +849,19 @@ export function writeFileBeneath(
 export function statBeneath(
   rootDirOrFh: PathLike | UringFileHandle,
   relPath: string,
+  options: UringStatOptions & { bigint: true; resolve?: number }
+): Promise<UringBigIntStats>;
+export function statBeneath(
+  rootDirOrFh: PathLike | UringFileHandle,
+  relPath: string,
   options?: UringStatOptions & { resolve?: number }
 ): Promise<UringStats>;
 
+export function lstatBeneath(
+  rootDirOrFh: PathLike | UringFileHandle,
+  relPath: string,
+  options: UringStatOptions & { bigint: true; resolve?: number }
+): Promise<UringBigIntStats>;
 export function lstatBeneath(
   rootDirOrFh: PathLike | UringFileHandle,
   relPath: string,
@@ -799,6 +902,12 @@ export const constants: typeof import('node:fs').constants & {
   POSIX_FADV_WILLNEED: number;
   POSIX_FADV_DONTNEED: number;
   POSIX_FADV_NOREUSE: number;
+  RESOLVE_NO_XDEV: number;
+  RESOLVE_NO_MAGICLINKS: number;
+  RESOLVE_NO_SYMLINKS: number;
+  RESOLVE_BENEATH: number;
+  RESOLVE_IN_ROOT: number;
+  RESOLVE_CACHED: number;
 };
 export const F_OK: number;
 export const R_OK: number;

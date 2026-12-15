@@ -48,7 +48,6 @@ const {
 const { UringFileHandle } = require('./lib/file_handle');
 const {
   readFile,
-  readFiles,
   readAt,
   readBatchAt,
   readv,
@@ -56,13 +55,16 @@ const {
 } = require('./lib/ops_read');
 const {
   writeFile,
-  writeFiles,
   appendFile,
   copyFile,
   writev,
   fallocate,
   fadvise,
 } = require('./lib/ops_write');
+const {
+  readFiles,
+  writeFiles,
+} = require('./lib/ops_batch');
 const {
   openBeneath,
   readFileBeneath,

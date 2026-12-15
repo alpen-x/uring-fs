@@ -423,4 +423,85 @@ describe('uring-fs v1.5.0-C - Full POSIX Surface (Off-libuv & Batched rm)', () =
       }
     }
   });
+
+  test('12. Round-7 JS hardening: worker_thread FileHandle ops, octal string mode, UringStats *Ns precision, and rm retry/abort', async () => {
+    const { Worker } = require('node:worker_threads');
+
+    // A. fh.truncate / fh.chmod / fh.utimes inside a worker_thread (isShardPoolAvailable() === false)
+    const workerFile = path.join(tmpDir, 'worker-fh-ops.txt');
+    await uringFs.writeFile(workerFile, 'hello-worker-fh');
+    const workerScript = `
+      const { parentPort, workerData } = require('node:worker_threads');
+      const uringFs = require(workerData.entry);
+      (async () => {
+        const fh = await uringFs.open(workerData.file, 'r+');
+        try {
+          await fh.truncate(5);
+          await fh.chmod('0640');
+          await fh.utimes(1700000000, 1700000100);
+          const st = await fh.stat();
+          parentPort.postMessage({ ok: true, size: st.size, mode: st.mode & 0o777, mtimeMs: st.mtimeMs });
+        } finally {
+          await fh.close();
+        }
+      })().catch((err) => parentPort.postMessage({ ok: false, message: err.message, code: err.code }));
+    `;
+    const workerRes = await new Promise((resolve, reject) => {
+      const w = new Worker(workerScript, {
+        eval: true,
+        workerData: { entry: path.join(__dirname, '..', 'index.js'), file: workerFile },
+      });
+      w.on('message', resolve);
+      w.on('error', reject);
+    });
+    assert.equal(workerRes.ok, true, workerRes.message);
+    assert.equal(workerRes.size, 5);
+    assert.equal(workerRes.mode, 0o640);
+    assert.equal(Math.trunc(workerRes.mtimeMs), 1700000100000);
+
+    // B. Octal string mode '0600' on writeFile & mkdir
+    const modeFile = path.join(tmpDir, 'octal-mode-file.txt');
+    const modeDir = path.join(tmpDir, 'octal-mode-dir');
+    await uringFs.writeFile(modeFile, 'secret', { mode: '0600' });
+    await uringFs.mkdir(modeDir, { mode: '0700' });
+    assert.equal((await uringFs.stat(modeFile)).mode & 0o777, 0o600 & ~process.umask());
+    assert.equal((await uringFs.stat(modeDir)).mode & 0o777, 0o700 & ~process.umask());
+
+    // C. UringStats bigint: true *Ns exact precision without float overflow
+    const stats = new uringFs.UringStats({
+      dev: 1, rdev: 0, size: 10, mode: 0o100644, uid: 1000, gid: 1000,
+      ino: 1, nlink: 1, blksize: 4096, blocks: 8,
+      atimeMs: 1770000000123.25, mtimeMs: 1770000000987.75,
+      ctimeMs: 1770000000000.0, birthtimeMs: 1770000000000.0,
+    }, true);
+    assert.equal(stats.atimeNs, 1770000000123250000n);
+    assert.equal(stats.mtimeNs, 1770000000987750000n);
+
+    // D. rm non-quadratic retry count & abortable retryDelay with CustomProvider
+    let rmCalls = 0;
+    const retryProvider = {
+      readFile: (p) => fsPromises.readFile(p),
+      writeFile: (p, d, o) => fsPromises.writeFile(p, d, o),
+      rm: async () => {
+        rmCalls++;
+        const err = new Error('EBUSY: busy');
+        err.code = 'EBUSY';
+        throw err;
+      },
+    };
+    await assert.rejects(
+      () => uringFs.rm(path.join(tmpDir, 'never-rm'), { fallback: retryProvider, maxRetries: 2, retryDelay: 5 }),
+      { code: 'EBUSY' }
+    );
+    assert.equal(rmCalls, 3);
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 20);
+    const t0 = Date.now();
+    await assert.rejects(
+      () => uringFs.rm(path.join(tmpDir, 'never-rm-abort'), { fallback: retryProvider, maxRetries: 3, retryDelay: 5000, signal: ac.signal }),
+      { code: 'ABORT_ERR' }
+    );
+    assert.ok(Date.now() - t0 < 1000, 'rm retryDelay should abort promptly without waiting 5000ms');
+  });
 });
