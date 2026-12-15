@@ -374,4 +374,51 @@ describe('uring-fs v1.5.0-C - Full POSIX Surface (Off-libuv & Batched rm)', () =
     await assert.rejects(() => fhClosed.readv([]), { code: 'EBADF' });
     await assert.rejects(() => fhClosed.writev([]), { code: 'EBADF' });
   });
+
+  test('11. Round-6 regressions (shard re-entrancy configure, read-only ancestor mkdirRecursive, native arg validation)', async () => {
+    const f1 = path.join(tmpDir, 'audit-reg-1.txt');
+
+    // P1-1: configure({ restrictions }) inside .then() of a shard-pool op must not see active_batches_ > 0
+    const statusBefore = uringFs.getRingStatus();
+    if (statusBefore.supported && statusBefore.restrictionsSupported) {
+      const reinitResult = await uringFs.statFiles([f1]).then(() => {
+        const disabled = uringFs.configure({ restrictions: false });
+        const restored = uringFs.configure({ restrictions: true });
+        return { disabled, restored };
+      });
+      assert.equal(reinitResult.disabled.restrictionsSupported, false);
+      assert.equal(reinitResult.restored.restrictionsSupported, true);
+    }
+
+    // P1-2: mkdirRecursive with read-only (0o555) ancestor must succeed when target parent is writable
+    const roAnc = path.join(tmpDir, 'ro-ancestor');
+    const writableChild = path.join(roAnc, 'writable');
+    await fsPromises.mkdir(writableChild, { recursive: true });
+    await fsPromises.chmod(roAnc, 0o555);
+    try {
+      const leaf = path.join(writableChild, 'deep', 'leaf');
+      const firstCreated = await uringFs.mkdir(leaf, { recursive: true });
+      assert.equal(firstCreated, path.join(writableChild, 'deep'));
+      assert.equal((await uringFs.stat(leaf)).isDirectory(), true);
+    } finally {
+      await fsPromises.chmod(roAnc, 0o755);
+    }
+
+    // P1-3 & P2-3 & P2-1: direct native validation & empty batch short-circuit
+    const nativePath = path.join(__dirname, '..', 'build', 'Release', 'uring_fs.node');
+    if (require('node:fs').existsSync(nativePath)) {
+      const native = require(nativePath);
+      if (typeof native.isSupported === 'function' && native.isSupported()) {
+        for (const fn of ['truncate', 'readlink', 'realpath', 'mkdtemp', 'rm', 'mkdirRecursive']) {
+          assert.throws(() => native[fn](), TypeError, `${fn}() with 0 args must throw TypeError`);
+        }
+        if (typeof native.isShardPoolAvailable === 'function' && native.isShardPoolAvailable()) {
+          assert.throws(() => native.readFilesBatch([], 0, NaN, 0), RangeError);
+          const emptyRead = await native.readFilesBatch([]);
+          assert.equal(emptyRead.meta.length, 0);
+          assert.equal(emptyRead.slabs.length, 4);
+        }
+      }
+    }
+  });
 });

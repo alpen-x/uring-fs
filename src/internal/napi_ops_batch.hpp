@@ -2,6 +2,8 @@
 #define URING_FS_INTERNAL_NAPI_OPS_BATCH_HPP
 
 #include "napi_ops_path.hpp"
+#include <cmath>
+#include <limits>
 
 Napi::Value IsShardPoolAvailable(const Napi::CallbackInfo& info) {
     RingContext* ctx = GetContext(info.Env());
@@ -29,14 +31,26 @@ Napi::Value IsShardPoolAvailable(const Napi::CallbackInfo& info) {
         Napi::TypeError::New(env, "Batch beneath dirFd must be a number").ThrowAsJavaScriptException();
         return false;
     }
-    int32_t dirFd = info[fd_idx].As<Napi::Number>().Int32Value();
+    double raw_fd = info[fd_idx].As<Napi::Number>().DoubleValue();
+    if (!std::isfinite(raw_fd) || std::trunc(raw_fd) != raw_fd ||
+        raw_fd < -1.0 || raw_fd > static_cast<double>(std::numeric_limits<int32_t>::max())) {
+        Napi::RangeError::New(env, "Batch beneath dirFd must be an integer >= -1").ThrowAsJavaScriptException();
+        return false;
+    }
+    int32_t dirFd = static_cast<int32_t>(raw_fd);
     int64_t rFlags = 0;
     if (info.Length() > flags_idx && !info[flags_idx].IsUndefined() && !info[flags_idx].IsNull()) {
         if (!info[flags_idx].IsNumber()) {
             Napi::TypeError::New(env, "Batch resolveFlags must be a number").ThrowAsJavaScriptException();
             return false;
         }
-        rFlags = info[flags_idx].As<Napi::Number>().Int64Value();
+        double raw_flags = info[flags_idx].As<Napi::Number>().DoubleValue();
+        if (!std::isfinite(raw_flags) || std::trunc(raw_flags) != raw_flags ||
+            raw_flags < 0.0 || raw_flags > 9007199254740991.0) {
+            Napi::RangeError::New(env, "Batch resolveFlags must be a non-negative safe integer").ThrowAsJavaScriptException();
+            return false;
+        }
+        rFlags = static_cast<int64_t>(raw_flags);
     }
     if (allow_minus1_sentinel && dirFd == -1 && rFlags == 0) {
         return true;
@@ -84,6 +98,15 @@ Napi::Value ReadFilesBatchUring(const Napi::CallbackInfo& info) {
     job->optimistic_read_size = opt_size;
     if (!ParseBatchBeneathArgs(env, info, 2, 3, job.get(), false)) {
         return env.Null();
+    }
+    if (n == 0) {
+        Napi::Array slabs = Napi::Array::New(env, SHARD_COUNT);
+        for (uint32_t s = 0; s < SHARD_COUNT; ++s) slabs.Set(s, env.Null());
+        Napi::Object out = Napi::Object::New(env);
+        out.Set("slabs", slabs);
+        out.Set("meta", Napi::Float64Array::New(env, 0));
+        job->deferred.Resolve(out);
+        return job->deferred.Promise();
     }
     job->items.resize(n);
 
@@ -165,6 +188,10 @@ Napi::Value WriteFilesBatchUring(const Napi::CallbackInfo& info) {
     job->atomic_write = atomicWrite;
     if (!ParseBatchBeneathArgs(env, info, 5, 6, job.get(), true)) {
         return env.Null();
+    }
+    if (n == 0) {
+        job->deferred.Resolve(env.Null());
+        return job->deferred.Promise();
     }
     job->items.resize(n);
 
@@ -271,6 +298,10 @@ Napi::Value StatFilesBatchUring(const Napi::CallbackInfo& info) {
     job->active_req_weight = n;
     if (!ParseBatchBeneathArgs(env, info, 2, 3, job.get(), false)) {
         return env.Null();
+    }
+    if (n == 0) {
+        job->deferred.Resolve(Napi::Float64Array::New(env, 0));
+        return job->deferred.Promise();
     }
     job->items.resize(n);
     job->stat_packed.assign(static_cast<size_t>(n) * STAT_PACKED_STRIDE, 0.0);

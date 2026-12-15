@@ -276,8 +276,9 @@ static inline void RunShardWriteCore(
             st.opened_ok = false;
 
             struct io_uring_sqe* s1 = io_uring_get_sqe(&w.ring);
+            int eff_dir_fd = (item.override_dir_fd >= 0) ? item.override_dir_fd : job->dir_fd;
             PrepOpenDirectSqe(
-                s1, job->use_openat2, job->dir_fd, item.path.c_str(),
+                s1, job->use_openat2, eff_dir_fd, item.path.c_str(),
                 open_flags, job->mode, job->resolve_flags, &st.how, slot
             );
             s1->flags |= IOSQE_IO_LINK;
@@ -423,34 +424,75 @@ static inline void RunShardWrite(uint32_t shard_id, ShardWorker& w, ShardedBatch
 
     static std::atomic<uint64_t> g_atomic_seq{0};
     size_t count = my_indices.size();
+    std::vector<ScopedFd> owned_parent_fds;
     std::vector<std::string> orig_paths(count);
     std::vector<std::string> tmp_paths(count);
+    std::vector<std::string> rename_targets(count);
+    std::vector<int> item_dir_fds(count, job->dir_fd);
+    std::vector<bool> item_active(count, false);
+    std::vector<size_t> active_indices;
+    active_indices.reserve(count);
+
     for (size_t k = 0; k < count; ++k) {
         size_t idx = my_indices[k];
         orig_paths[k] = std::move(job->items[idx].path);
         uint64_t seq = g_atomic_seq.fetch_add(1, std::memory_order_relaxed);
-        tmp_paths[k] = MakeIntraDirTempPath(orig_paths[k], shard_id, seq);
-        job->items[idx].path = tmp_paths[k];
+        if (job->use_openat2) {
+            int parent_fd = -1;
+            std::string base_name;
+            int prep_err = 0;
+            BatchSyscallId prep_sys = BATCH_SYS_OPENAT2;
+            if (!PrepareBeneathAtomicParent(
+                    job->dir_fd,
+                    job->resolve_flags,
+                    orig_paths[k],
+                    owned_parent_fds,
+                    &parent_fd,
+                    &base_name,
+                    &prep_err,
+                    &prep_sys
+                )) {
+                job->items[idx].saved_errno = prep_err;
+                job->items[idx].syscall_id = prep_sys;
+                job->items[idx].path = std::move(orig_paths[k]);
+                continue;
+            }
+            item_dir_fds[k] = parent_fd;
+            job->items[idx].override_dir_fd = parent_fd;
+            tmp_paths[k] = MakeTempBasename(shard_id, seq);
+            job->items[idx].path = tmp_paths[k];
+            rename_targets[k] = std::move(base_name);
+        } else {
+            tmp_paths[k] = MakeIntraDirTempPath(orig_paths[k], shard_id, seq);
+            job->items[idx].path = tmp_paths[k];
+            rename_targets[k] = orig_paths[k];
+        }
+        item_active[k] = true;
+        active_indices.push_back(idx);
     }
 
-    RunShardWriteCore(shard_id, w, job, my_indices, O_WRONLY | O_CREAT | O_EXCL, stop_flag);
+    RunShardWriteCore(shard_id, w, job, active_indices, O_WRONLY | O_CREAT | O_EXCL, stop_flag);
 
-    std::vector<size_t> ok_indices;
-    std::vector<std::string> ok_tmps;
-    ok_indices.reserve(count);
-    ok_tmps.reserve(count);
+    std::vector<AtomicRenameEntry> rename_entries;
+    rename_entries.reserve(active_indices.size());
     for (size_t k = 0; k < count; ++k) {
+        if (!item_active[k]) continue;
         size_t idx = my_indices[k];
         job->items[idx].path = std::move(orig_paths[k]);
+        job->items[idx].override_dir_fd = -1;
         if (job->items[idx].saved_errno == 0) {
-            ok_indices.push_back(idx);
-            ok_tmps.push_back(std::move(tmp_paths[k]));
+            rename_entries.push_back(AtomicRenameEntry{
+                idx,
+                item_dir_fds[k],
+                std::move(tmp_paths[k]),
+                std::move(rename_targets[k]),
+            });
         } else {
-            CleanupAtomicTempFile(job->dir_fd, tmp_paths[k]);
+            CleanupAtomicTempFile(item_dir_fds[k], tmp_paths[k]);
         }
     }
 
-    RenameAtomicBatchOnRing(w, job, ok_indices, ok_tmps, stop_flag);
+    RenameAtomicBatchOnRing(w, job, rename_entries, stop_flag);
 }
 
 #endif // URING_FS_INTERNAL_SHARD_OPS_HPP

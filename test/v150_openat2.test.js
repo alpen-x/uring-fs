@@ -282,6 +282,46 @@ describe('uring-fs v1.5.0 - IORING_OP_OPENAT2 & RESOLVE_BENEATH Kernel Confineme
     }
   });
 
+  test('5c. writeFiles({ beneath, atomic: true }) enforces confinement across native & fallback (Round-6 P0-1)', async () => {
+    const subLink = path.join(sandboxDir, 'sub_link');
+    await fsPromises.symlink('sub', subLink);
+    try {
+      const backends = [{}, { fallback: 'fs' }, { fallback: 'worker' }];
+      for (const opts of backends) {
+        await uringFs.writeFiles([['sub/atomic_ok.txt', 'safe-atomic']], { ...opts, beneath: sandboxDir, atomic: true });
+        assert.equal(await uringFs.readFileBeneath(sandboxDir, 'sub/atomic_ok.txt', 'utf8'), 'safe-atomic');
+
+        for (const badPath of ['../pwn_atomic.txt', '/pwn_atomic.txt', 'escape_dir/pwn_atomic.txt']) {
+          await assert.rejects(
+            () => uringFs.writeFiles([[badPath, 'pwn']], { ...opts, beneath: sandboxDir, atomic: true }),
+            (err) => err.code === 'EXDEV',
+            `${JSON.stringify(opts)}: expected EXDEV on atomic write ${badPath}`
+          );
+        }
+        assert.equal(fs.existsSync(path.join(tmpDir, 'pwn_atomic.txt')), false);
+        assert.equal(fs.existsSync(path.join(outsideDir, 'pwn_atomic.txt')), false);
+
+        await uringFs.writeFiles(
+          [['../clamped_atomic.txt', 'in-root-1'], ['/clamped_root.txt', 'in-root-2']],
+          { ...opts, beneath: sandboxDir, resolve: RESOLVE_IN_ROOT, atomic: true }
+        );
+        assert.equal(await uringFs.readFileBeneath(sandboxDir, 'clamped_atomic.txt', 'utf8'), 'in-root-1');
+        assert.equal(await uringFs.readFileBeneath(sandboxDir, 'clamped_root.txt', 'utf8'), 'in-root-2');
+        assert.equal(fs.existsSync(path.join(tmpDir, 'clamped_atomic.txt')), false);
+
+        await assert.rejects(
+          () => uringFs.writeFiles(
+            [['sub_link/blocked.txt', 'x']],
+            { ...opts, beneath: sandboxDir, resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS, atomic: true }
+          ),
+          (err) => err.code === 'ELOOP'
+        );
+      }
+    } finally {
+      await fsPromises.rm(subLink, { force: true });
+    }
+  });
+
   test('6. Lifecycle, validation, AbortSignal, and fault injection', async () => {
     const dirFh = await uringFs.open(sandboxDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
     await dirFh.close();

@@ -5,6 +5,15 @@
 #include <cmath>
 #include <climits>
 
+template <typename Fn>
+static inline auto RetryEintr(Fn&& fn) {
+    decltype(fn()) rc;
+    do {
+        rc = fn();
+    } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
 static inline struct timespec DoubleSecToTimespec(double sec) {
     struct timespec ts{};
     if (!std::isfinite(sec)) {
@@ -173,10 +182,10 @@ static inline void RmRecursiveOnShard(
 
         file_names.clear();
         discovered.clear();
-        int scan_err = ReadDirEntriesGetdents64(w, dfd.fd, [&](const char* name, uint8_t dtype) {
+        int scan_err = ReadDirEntriesGetdents64(w, dfd.fd, [&](std::string_view name, uint8_t dtype) {
             if (dtype == DT_UNKNOWN) {
                 struct stat est{};
-                if (fstatat(dfd.fd, name, &est, AT_SYMLINK_NOFOLLOW) == 0) {
+                if (fstatat(dfd.fd, name.data(), &est, AT_SYMLINK_NOFOLLOW) == 0) {
                     dtype = ModeToDirentType(est.st_mode);
                 }
             }
@@ -184,7 +193,7 @@ static inline void RmRecursiveOnShard(
                 discovered.push_back(
                     cur_rel.empty()
                         ? std::string(name)
-                        : (cur_rel + "/" + name)
+                        : (cur_rel + "/" + std::string(name))
                 );
             } else {
                 file_names.emplace_back(name);
@@ -209,6 +218,9 @@ static inline void RmRecursiveOnShard(
     }
 
     if (walk.finished_shards.fetch_add(1, std::memory_order_acq_rel) < SHARD_COUNT - 1U) {
+        return;
+    }
+    if (stop_flag.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -315,17 +327,23 @@ static inline int MkdirRecursiveOnShard(
                 if (first_created->empty()) {
                     *first_created = cur;
                 }
-            } else if (errno == EEXIST) {
+            } else {
+                int mk_err = errno;
+                bool check_dir = (mk_err == EEXIST) ||
+                    (seg_end < len && (mk_err == EROFS || mk_err == EACCES || mk_err == EBUSY || mk_err == EISDIR));
+                if (!check_dir) {
+                    return mk_err;
+                }
                 struct stat st{};
                 if (::stat(cur.c_str(), &st) == 0) {
                     if (!S_ISDIR(st.st_mode)) {
-                        return (seg_end == len) ? EEXIST : ENOTDIR;
+                        return (mk_err == EEXIST) ? ((seg_end == len) ? EEXIST : ENOTDIR) : mk_err;
                     }
-                } else {
+                } else if (mk_err == EEXIST) {
                     return (errno == ELOOP) ? ELOOP : ((seg_end == len) ? EEXIST : ENOTDIR);
+                } else {
+                    return mk_err;
                 }
-            } else {
-                return errno;
             }
         }
         if (slash == std::string::npos || slash >= len) break;
@@ -404,11 +422,15 @@ static inline void RunShardPosix(
     switch (job->posix_op) {
         case POSIX_OP_TRUNCATE:
             job->posix_syscall_name = "truncate";
-            set_errno_if_neg(::truncate(job->dir_path.c_str(), static_cast<off_t>(job->posix_len)));
+            set_errno_if_neg(RetryEintr([&]() {
+                return ::truncate(job->dir_path.c_str(), static_cast<off_t>(job->posix_len));
+            }));
             break;
         case POSIX_OP_FTRUNCATE:
             job->posix_syscall_name = "ftruncate";
-            set_errno_if_neg(::ftruncate(job->posix_fd, static_cast<off_t>(job->posix_len)));
+            set_errno_if_neg(RetryEintr([&]() {
+                return ::ftruncate(job->posix_fd, static_cast<off_t>(job->posix_len));
+            }));
             break;
         case POSIX_OP_READLINK: {
             job->posix_syscall_name = "readlink";
@@ -428,23 +450,33 @@ static inline void RunShardPosix(
             break;
         case POSIX_OP_CHMOD:
             job->posix_syscall_name = "chmod";
-            set_errno_if_neg(::chmod(job->dir_path.c_str(), job->mode));
+            set_errno_if_neg(RetryEintr([&]() {
+                return ::chmod(job->dir_path.c_str(), job->mode);
+            }));
             break;
         case POSIX_OP_FCHMOD:
             job->posix_syscall_name = "fchmod";
-            set_errno_if_neg(::fchmod(job->posix_fd, job->mode));
+            set_errno_if_neg(RetryEintr([&]() {
+                return ::fchmod(job->posix_fd, job->mode);
+            }));
             break;
         case POSIX_OP_CHOWN:
             job->posix_syscall_name = "chown";
-            set_errno_if_neg(::chown(job->dir_path.c_str(), job->posix_uid, job->posix_gid));
+            set_errno_if_neg(RetryEintr([&]() {
+                return ::chown(job->dir_path.c_str(), job->posix_uid, job->posix_gid);
+            }));
             break;
         case POSIX_OP_FCHOWN:
             job->posix_syscall_name = "fchown";
-            set_errno_if_neg(::fchown(job->posix_fd, job->posix_uid, job->posix_gid));
+            set_errno_if_neg(RetryEintr([&]() {
+                return ::fchown(job->posix_fd, job->posix_uid, job->posix_gid);
+            }));
             break;
         case POSIX_OP_LCHOWN:
             job->posix_syscall_name = "lchown";
-            set_errno_if_neg(::lchown(job->dir_path.c_str(), job->posix_uid, job->posix_gid));
+            set_errno_if_neg(RetryEintr([&]() {
+                return ::lchown(job->dir_path.c_str(), job->posix_uid, job->posix_gid);
+            }));
             break;
         case POSIX_OP_UTIMES: {
             job->posix_syscall_name = "utime";
@@ -452,7 +484,9 @@ static inline void RunShardPosix(
                 DoubleSecToTimespec(job->posix_atime_sec),
                 DoubleSecToTimespec(job->posix_mtime_sec),
             };
-            set_errno_if_neg(utimensat(AT_FDCWD, job->dir_path.c_str(), ts, 0));
+            set_errno_if_neg(RetryEintr([&]() {
+                return utimensat(AT_FDCWD, job->dir_path.c_str(), ts, 0);
+            }));
             break;
         }
         case POSIX_OP_FUTIMES: {
@@ -461,7 +495,9 @@ static inline void RunShardPosix(
                 DoubleSecToTimespec(job->posix_atime_sec),
                 DoubleSecToTimespec(job->posix_mtime_sec),
             };
-            set_errno_if_neg(futimens(job->posix_fd, ts));
+            set_errno_if_neg(RetryEintr([&]() {
+                return futimens(job->posix_fd, ts);
+            }));
             break;
         }
         case POSIX_OP_LUTIMES: {
@@ -470,7 +506,9 @@ static inline void RunShardPosix(
                 DoubleSecToTimespec(job->posix_atime_sec),
                 DoubleSecToTimespec(job->posix_mtime_sec),
             };
-            set_errno_if_neg(utimensat(AT_FDCWD, job->dir_path.c_str(), ts, AT_SYMLINK_NOFOLLOW));
+            set_errno_if_neg(RetryEintr([&]() {
+                return utimensat(AT_FDCWD, job->dir_path.c_str(), ts, AT_SYMLINK_NOFOLLOW);
+            }));
             break;
         }
         case POSIX_OP_MKDTEMP: {
@@ -495,9 +533,7 @@ static inline void RunShardPosix(
             break;
     }
 
-    job->total_sqes.fetch_add(sqes, std::memory_order_relaxed);
-    job->total_submits.fetch_add(submits, std::memory_order_relaxed);
-    job->total_cqes.fetch_add(cqes, std::memory_order_relaxed);
+    job->AddRingMetrics(sqes, submits, cqes);
 }
 
 #endif // URING_FS_INTERNAL_POSIX_OFFLOAD_HPP

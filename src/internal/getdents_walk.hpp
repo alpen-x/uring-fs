@@ -52,7 +52,8 @@ static inline int ReadDirEntriesGetdents64(ShardWorker& w, int dfd, Fn&& on_entr
             size_t name_len = ::strnlen(name, max_name);
             if (name_len > 0 && name_len < max_name &&
                 !(name[0] == '.' && (name_len == 1 || (name_len == 2 && name[1] == '.')))) {
-                on_entry(name, hdr.d_type);
+                // `name[name_len] == '\0'` is guaranteed by `name_len < max_name`.
+                on_entry(std::string_view(name, name_len), hdr.d_type);
             }
             pos += hdr.d_reclen;
         }

@@ -174,6 +174,7 @@ struct BatchFileItem {
     size_t write_len = 0;
     uint32_t target_shard = 0;
     int32_t shard_idx = 0;
+    int override_dir_fd = -1;
     size_t slab_offset = 0;
     size_t bytes_read = 0;
     int saved_errno = 0;
@@ -307,12 +308,7 @@ struct ShardedBatchJob {
         total_cqes.fetch_add(cqes, std::memory_order_relaxed);
     }
 
-    ~ShardedBatchJob() {
-        write_staging.Free();
-        for (uint32_t i = 0; i < SHARD_COUNT; ++i) {
-            slabs[i].Free();
-        }
-    }
+    ~ShardedBatchJob() = default;
 };
 
 #endif // URING_FS_INTERNAL_SHARD_SLAB_HPP

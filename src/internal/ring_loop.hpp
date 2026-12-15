@@ -269,12 +269,14 @@ static void OnShardPoolComplete(uv_async_t* handle) {
     if (!ctx || ctx->shutting_down || !ctx->shard_pool) return;
 
     std::vector<ShardedBatchJob*> done = ctx->shard_pool->DrainCompleted();
-    for (ShardedBatchJob* job : done) {
-        ResolveShardBatchJob(ctx, job);
-        ctx->shard_pool->NotifyBatchResolved();
-        delete job;
+    for (ShardedBatchJob* raw : done) {
+        std::unique_ptr<ShardedBatchJob> job(raw);
+        if (ctx->shutting_down) continue;
+        ResolveShardBatchJob(ctx, job.get());
     }
-    UnrefEventLoopIfIdle(ctx);
+    if (!ctx->shutting_down) {
+        UnrefEventLoopIfIdle(ctx);
+    }
 }
 
 #endif // URING_FS_INTERNAL_RING_LOOP_HPP

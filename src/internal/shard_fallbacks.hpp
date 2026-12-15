@@ -100,15 +100,24 @@ static inline int OpenShardFallbackFd(
     const ShardedBatchJob* job,
     const char* target_path,
     int eff_flags,
-    mode_t mode
+    mode_t mode,
+    int override_dir_fd = -1
 ) {
     if (job && job->use_openat2) {
         struct open_how how{};
         PopulateOpenHow(&how, eff_flags, mode, job->resolve_flags, false);
-        long ret = syscall(SYS_openat2, job->dir_fd, target_path, &how, sizeof(how));
+        int dfd = (override_dir_fd >= 0) ? override_dir_fd : job->dir_fd;
+        long ret = -1;
+        do {
+            ret = syscall(SYS_openat2, dfd, target_path, &how, sizeof(how));
+        } while (ret < 0 && errno == EINTR);
         return static_cast<int>(ret);
     }
-    return open(target_path, eff_flags | O_CLOEXEC, mode);
+    int fd = -1;
+    do {
+        fd = open(target_path, eff_flags | O_CLOEXEC, mode);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
 }
 
 static inline void FinishReadFallback(
@@ -209,7 +218,7 @@ static inline void FinishWriteFallback(
     if (already_opened) {
         eff_flags &= ~(O_CREAT | O_EXCL | O_TRUNC);
     }
-    ScopedFd fd(OpenShardFallbackFd(job, item.path.c_str(), eff_flags, mode));
+    ScopedFd fd(OpenShardFallbackFd(job, item.path.c_str(), eff_flags, mode, item.override_dir_fd));
     if (fd.fd < 0) {
         item.saved_errno = errno;
         item.syscall_id = BATCH_SYS_OPEN;

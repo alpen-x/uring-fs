@@ -26,7 +26,7 @@ static inline void ResolveShardWriteJob(ShardedBatchJob* job) {
         return;
     }
     Napi::Int32Array errs = Napi::Int32Array::New(job->env, n * 2);
-    if (job->env.IsExceptionPending() || errs.Data() == nullptr) {
+    if (job->env.IsExceptionPending() || (n > 0 && errs.Data() == nullptr)) {
         RejectShardJobPending(job);
         return;
     }
@@ -77,7 +77,7 @@ static inline void ResolveShardReadJob(ShardedBatchJob* job) {
     }
 
     Napi::Float64Array meta = Napi::Float64Array::New(job->env, n * 3);
-    if (job->env.IsExceptionPending() || meta.Data() == nullptr) {
+    if (job->env.IsExceptionPending() || (n > 0 && meta.Data() == nullptr)) {
         RejectShardJobPending(job);
         return;
     }
@@ -310,7 +310,7 @@ static inline void ResolveShardPosixJob(ShardedBatchJob* job) {
         Napi::Value errs_val = job->env.Null();
         if (any_err) {
             Napi::Int32Array errs = Napi::Int32Array::New(job->env, n);
-            if (job->env.IsExceptionPending() || errs.Data() == nullptr) {
+            if (job->env.IsExceptionPending() || (n > 0 && errs.Data() == nullptr)) {
                 RejectShardJobPending(job);
                 return;
             }

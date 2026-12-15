@@ -3,12 +3,18 @@
 
 #include "napi_ops_batch.hpp"
 
-[[nodiscard]] static inline bool ParseNonNullPathArg(Napi::Env env, Napi::Value val, const char* name, std::string* out) {
-    if (!val.IsString()) {
+[[nodiscard]] static inline bool ParseNonNullPathArg(
+    const Napi::CallbackInfo& info,
+    size_t idx,
+    const char* name,
+    std::string* out
+) {
+    Napi::Env env = info.Env();
+    if (info.Length() <= idx || !info[idx].IsString()) {
         Napi::TypeError::New(env, std::string("The '") + name + "' argument must be a string").ThrowAsJavaScriptException();
         return false;
     }
-    std::string p = val.As<Napi::String>().Utf8Value();
+    std::string p = info[idx].As<Napi::String>().Utf8Value();
     if (p.find('\0') != std::string::npos) {
         Napi::TypeError::New(env, std::string("The '") + name + "' argument must not contain null bytes").ThrowAsJavaScriptException();
         return false;
@@ -55,7 +61,7 @@ static inline Napi::Value DispatchPosixJob(Napi::Env env, std::unique_ptr<Sharde
 Napi::Value TruncateUring(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     std::string p;
-    if (info.Length() < 1 || !ParseNonNullPathArg(env, info[0], "path", &p)) return env.Null();
+    if (!ParseNonNullPathArg(info, 0, "path", &p)) return env.Null();
     int64_t len = (info.Length() >= 2 && info[1].IsNumber()) ? info[1].As<Napi::Number>().Int64Value() : 0;
     auto job = CreatePosixJob(env, POSIX_OP_TRUNCATE, "truncate");
     if (!job) return RejectPosixUnavailable(env, "truncate", p);
@@ -83,7 +89,7 @@ Napi::Value FhTruncateUring(const Napi::CallbackInfo& info) {
 Napi::Value ReadlinkUring(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     std::string p;
-    if (info.Length() < 1 || !ParseNonNullPathArg(env, info[0], "path", &p)) return env.Null();
+    if (!ParseNonNullPathArg(info, 0, "path", &p)) return env.Null();
     auto job = CreatePosixJob(env, POSIX_OP_READLINK, "readlink");
     if (!job) return RejectPosixUnavailable(env, "readlink", p);
     job->dir_path = std::move(p);
@@ -95,7 +101,7 @@ Napi::Value ReadlinkUring(const Napi::CallbackInfo& info) {
 Napi::Value RealpathUring(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     std::string p;
-    if (info.Length() < 1 || !ParseNonNullPathArg(env, info[0], "path", &p)) return env.Null();
+    if (!ParseNonNullPathArg(info, 0, "path", &p)) return env.Null();
     auto job = CreatePosixJob(env, POSIX_OP_REALPATH, "realpath");
     if (!job) return RejectPosixUnavailable(env, "realpath", p);
     job->dir_path = std::move(p);
@@ -107,10 +113,9 @@ Napi::Value RealpathUring(const Napi::CallbackInfo& info) {
 Napi::Value ChmodUring(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     std::string p;
-    if (info.Length() < 2 || !ParseNonNullPathArg(env, info[0], "path", &p) || !info[1].IsNumber()) {
-        if (!env.IsExceptionPending()) {
-            Napi::TypeError::New(env, "Expected (path: string, mode: number)").ThrowAsJavaScriptException();
-        }
+    if (!ParseNonNullPathArg(info, 0, "path", &p)) return env.Null();
+    if (info.Length() < 2 || !info[1].IsNumber()) {
+        Napi::TypeError::New(env, "Expected (path: string, mode: number)").ThrowAsJavaScriptException();
         return env.Null();
     }
     auto job = CreatePosixJob(env, POSIX_OP_CHMOD, "chmod");
@@ -138,10 +143,9 @@ Napi::Value FhChmodUring(const Napi::CallbackInfo& info) {
 static inline Napi::Value ChownPathCommon(const Napi::CallbackInfo& info, PosixOffloadOp op, const char* sys) {
     Napi::Env env = info.Env();
     std::string p;
-    if (info.Length() < 3 || !ParseNonNullPathArg(env, info[0], "path", &p) || !info[1].IsNumber() || !info[2].IsNumber()) {
-        if (!env.IsExceptionPending()) {
-            Napi::TypeError::New(env, "Expected (path: string, uid: number, gid: number)").ThrowAsJavaScriptException();
-        }
+    if (!ParseNonNullPathArg(info, 0, "path", &p)) return env.Null();
+    if (info.Length() < 3 || !info[1].IsNumber() || !info[2].IsNumber()) {
+        Napi::TypeError::New(env, "Expected (path: string, uid: number, gid: number)").ThrowAsJavaScriptException();
         return env.Null();
     }
     auto job = CreatePosixJob(env, op, sys);
@@ -179,10 +183,9 @@ Napi::Value FhChownUring(const Napi::CallbackInfo& info) {
 static inline Napi::Value UtimesPathCommon(const Napi::CallbackInfo& info, PosixOffloadOp op, const char* sys) {
     Napi::Env env = info.Env();
     std::string p;
-    if (info.Length() < 3 || !ParseNonNullPathArg(env, info[0], "path", &p) || !info[1].IsNumber() || !info[2].IsNumber()) {
-        if (!env.IsExceptionPending()) {
-            Napi::TypeError::New(env, "Expected (path: string, atimeSec: number, mtimeSec: number)").ThrowAsJavaScriptException();
-        }
+    if (!ParseNonNullPathArg(info, 0, "path", &p)) return env.Null();
+    if (info.Length() < 3 || !info[1].IsNumber() || !info[2].IsNumber()) {
+        Napi::TypeError::New(env, "Expected (path: string, atimeSec: number, mtimeSec: number)").ThrowAsJavaScriptException();
         return env.Null();
     }
     auto job = CreatePosixJob(env, op, sys);
@@ -220,7 +223,7 @@ Napi::Value FhUtimesUring(const Napi::CallbackInfo& info) {
 Napi::Value MkdtempUring(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     std::string p;
-    if (info.Length() < 1 || !ParseNonNullPathArg(env, info[0], "prefix", &p)) return env.Null();
+    if (!ParseNonNullPathArg(info, 0, "prefix", &p)) return env.Null();
     auto job = CreatePosixJob(env, POSIX_OP_MKDTEMP, "mkdtemp");
     if (!job) return RejectPosixUnavailable(env, "mkdtemp", p);
     job->dir_path = std::move(p);
@@ -232,7 +235,7 @@ Napi::Value MkdtempUring(const Napi::CallbackInfo& info) {
 Napi::Value RmUring(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     std::string p;
-    if (info.Length() < 1 || !ParseNonNullPathArg(env, info[0], "path", &p)) return env.Null();
+    if (!ParseNonNullPathArg(info, 0, "path", &p)) return env.Null();
     auto job = CreatePosixJob(env, POSIX_OP_RM, "rm");
     if (!job) return RejectPosixUnavailable(env, "rm", p);
     job->dir_path = std::move(p);
@@ -257,7 +260,7 @@ Napi::Value RmUring(const Napi::CallbackInfo& info) {
 Napi::Value MkdirRecursiveUring(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     std::string p;
-    if (info.Length() < 1 || !ParseNonNullPathArg(env, info[0], "path", &p)) return env.Null();
+    if (!ParseNonNullPathArg(info, 0, "path", &p)) return env.Null();
     mode_t mode = (info.Length() >= 2 && info[1].IsNumber())
         ? static_cast<mode_t>(info[1].As<Napi::Number>().Uint32Value())
         : 0777;

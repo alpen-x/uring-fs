@@ -20,7 +20,10 @@ static inline uint8_t ModeToDirentType(mode_t mode) {
 static inline int OpenSubdirBeneathNoSymlinks(int root_dfd, const std::string& rel_path) {
     struct open_how how{};
     PopulateOpenHow(&how, O_RDONLY | O_DIRECTORY, 0, RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS, false);
-    long fd = syscall(SYS_openat2, root_dfd, rel_path.c_str(), &how, sizeof(how));
+    long fd = -1;
+    do {
+        fd = syscall(SYS_openat2, root_dfd, rel_path.c_str(), &how, sizeof(how));
+    } while (fd < 0 && errno == EINTR);
     if (fd >= 0 || errno != ENOSYS) {
         return static_cast<int>(fd);
     }
@@ -32,8 +35,16 @@ static inline int OpenSubdirBeneathNoSymlinks(int root_dfd, const std::string& r
         std::string seg = (slash == std::string::npos)
             ? rel_path.substr(start)
             : rel_path.substr(start, slash - start);
+        if (seg == "..") {
+            close(cur);
+            errno = EXDEV;
+            return -1;
+        }
         if (!seg.empty() && seg != ".") {
-            int next = openat(cur, seg.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+            int next = -1;
+            do {
+                next = openat(cur, seg.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+            } while (next < 0 && errno == EINTR);
             int saved = errno;
             close(cur);
             if (next < 0) {
@@ -154,15 +165,19 @@ static inline void RunShardReaddir(
     uint64_t cqes = 0;
 
     if (!job->readdir_recursive || !job->walk) {
-        ScopedFd dfd(open(job->dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        int raw_dfd = -1;
+        do {
+            raw_dfd = open(job->dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        } while (raw_dfd < 0 && errno == EINTR);
+        ScopedFd dfd(raw_dfd);
         if (dfd.fd < 0) {
             job->job_errno = errno;
             job->job_syscall = BATCH_SYS_SCANDIR;
             return;
         }
-        int scan_err = ReadDirEntriesGetdents64(w, dfd.fd, [&](const char* name, uint8_t d_type) {
+        int scan_err = ReadDirEntriesGetdents64(w, dfd.fd, [&](std::string_view name, uint8_t d_type) {
             ReaddirRawEntry raw;
-            raw.name = name;
+            raw.name.assign(name.data(), name.size());
             raw.d_type = d_type;
             job->dir_entries.push_back(std::move(raw));
         });
@@ -175,9 +190,7 @@ static inline void RunShardReaddir(
             w, dfd.fd, job, job->dir_entries, job->stat_packed,
             0, job->dir_entries.size(), &sqes, &submits, &cqes, stop_flag
         );
-        job->total_sqes.fetch_add(sqes, std::memory_order_relaxed);
-        job->total_submits.fetch_add(submits, std::memory_order_relaxed);
-        job->total_cqes.fetch_add(cqes, std::memory_order_relaxed);
+        job->AddRingMetrics(sqes, submits, cqes);
         return;
     }
 
@@ -185,7 +198,11 @@ static inline void RunShardReaddir(
     {
         std::lock_guard<std::mutex> lk(st.mtx);
         if (!st.init_done) {
-            st.root_fd.fd = open(job->dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            int raw_root = -1;
+            do {
+                raw_root = open(job->dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            } while (raw_root < 0 && errno == EINTR);
+            st.root_fd.fd = raw_root;
             if (st.root_fd.fd < 0) {
                 st.init_errno = errno;
                 st.early_done = true;
@@ -218,9 +235,9 @@ static inline void RunShardReaddir(
         }
 
         size_t start_idx = my_entries.size();
-        int scan_err = ReadDirEntriesGetdents64(w, dfd.fd, [&](const char* name, uint8_t d_type) {
+        int scan_err = ReadDirEntriesGetdents64(w, dfd.fd, [&](std::string_view name, uint8_t d_type) {
             ReaddirRawEntry raw;
-            raw.name = name;
+            raw.name.assign(name.data(), name.size());
             raw.parent_rel = cur_rel;
             raw.d_type = d_type;
             my_entries.push_back(std::move(raw));
@@ -250,11 +267,10 @@ static inline void RunShardReaddir(
         FinishWalkDir(st, discovered, false);
     }
 
-    job->total_sqes.fetch_add(sqes, std::memory_order_relaxed);
-    job->total_submits.fetch_add(submits, std::memory_order_relaxed);
-    job->total_cqes.fetch_add(cqes, std::memory_order_relaxed);
+    job->AddRingMetrics(sqes, submits, cqes);
 
     if (st.finished_shards.fetch_add(1, std::memory_order_acq_rel) == SHARD_COUNT - 1U) {
+        if (stop_flag.load(std::memory_order_acquire)) return;
         if (st.init_errno != 0) {
             job->job_errno = st.init_errno;
             job->job_syscall = BATCH_SYS_SCANDIR;

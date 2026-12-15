@@ -123,18 +123,19 @@ public:
                 live_jobs_.erase(job);
             }
         }
-        uint64_t remaining = active_batches_.load(std::memory_order_acquire);
-        if (remaining == 0 && async_handle_ != nullptr) {
-            uv_unref(reinterpret_cast<uv_handle_t*>(async_handle_));
+        if (!out.empty()) {
+            uint64_t drained = static_cast<uint64_t>(out.size());
+            uint64_t prev = active_batches_.fetch_sub(drained, std::memory_order_acq_rel);
+            if (prev <= drained && async_handle_ != nullptr) {
+                uv_unref(reinterpret_cast<uv_handle_t*>(async_handle_));
+            }
+        } else {
+            uint64_t remaining = active_batches_.load(std::memory_order_acquire);
+            if (remaining == 0 && async_handle_ != nullptr) {
+                uv_unref(reinterpret_cast<uv_handle_t*>(async_handle_));
+            }
         }
         return out;
-    }
-
-    inline void NotifyBatchResolved() {
-        uint64_t prev = active_batches_.fetch_sub(1, std::memory_order_acq_rel);
-        if (prev == 1 && async_handle_ != nullptr) {
-            uv_unref(reinterpret_cast<uv_handle_t*>(async_handle_));
-        }
     }
 
     inline bool ReinitRings(bool restrictions_enabled, bool require_restrictions) {
