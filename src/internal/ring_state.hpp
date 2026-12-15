@@ -131,7 +131,16 @@ struct RingContext {
         }
         bool ring_quiescent = true;
         if (ring_supported) {
-            ring_quiescent = DrainRingForShutdown(&ring, in_flight_sqes, SHUTDOWN_DRAIN_TIMEOUT_MS);
+            ring_quiescent = DrainRingForShutdown(&ring, in_flight_sqes, SHUTDOWN_DRAIN_TIMEOUT_MS, [](uint64_t user_data, int32_t res) {
+                if (user_data == 0) return;
+                IORequest* req = reinterpret_cast<IORequest*>(static_cast<uintptr_t>(user_data));
+                if (req->is_linked_chain) return;
+                if (req->stage == STAGE_CLOSE && res != -ECANCELED) {
+                    req->fd = -1;
+                } else if ((req->stage == STAGE_OPEN || req->stage == STAGE_OPEN_DIRFD || req->stage == STAGE_OPEN_DEST) && res >= 0) {
+                    ::close(res);
+                }
+            });
             io_uring_queue_exit(&ring);
             ring_supported = false;
         }

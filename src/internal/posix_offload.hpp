@@ -68,7 +68,7 @@ static inline int UnlinkFilesBatchOnRing(
 
     int first_err = 0;
     RunRingItemBatch(
-        &w.ring,
+        w,
         names.size(),
         stop_flag,
         sqes,

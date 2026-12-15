@@ -467,4 +467,74 @@ describe('uring-fs v1.5.0 - IORING_OP_OPENAT2 & RESOLVE_BENEATH Kernel Confineme
       await dirFh.close();
     }
   });
+
+  test('12. R8+J2 polish regressions: resolve > 0x3f, trailing /. & symlink /, non-io_uring beneath handle, mid-flight abort + close', async () => {
+    // 1. resolve > 0x3f (e.g. 0x100000010 wraps 32-bit bitwise ops if not checked with > 0x3f)
+    await assert.rejects(
+      () => uringFs.readFileBeneath(sandboxDir, 'a.txt', { resolve: 0x100000010 }),
+      (err) => err.code === 'EINVAL'
+    );
+
+    // 2. Trailing /. on file -> ENOTDIR, on missing -> ENOENT (fallback)
+    await assert.rejects(
+      () => uringFs.readFileBeneath(sandboxDir, 'a.txt/.', { fallback: 'fs' }),
+      (err) => err.code === 'ENOTDIR'
+    );
+    await assert.rejects(
+      () => uringFs.readFileBeneath(sandboxDir, 'missing/.', { fallback: 'fs' }),
+      (err) => err.code === 'ENOENT'
+    );
+
+    // 3. Final symlink target ending in '/' -> ENOTDIR (fallback)
+    const linkToFileSlash = path.join(sandboxDir, 'link_to_file_slash');
+    await fsPromises.symlink('a.txt/', linkToFileSlash);
+    await assert.rejects(
+      () => uringFs.readFileBeneath(sandboxDir, 'link_to_file_slash', { fallback: 'fs' }),
+      (err) => err.code === 'ENOTDIR'
+    );
+
+    // 4. readFiles / writeFiles / statFiles with a fallback CustomProvider UringFileHandle
+    const customProvider = {
+      open: (p, f, m) => fsPromises.open(p, f, m),
+      readFile: (p) => fsPromises.readFile(p),
+      writeFile: (p, d, o) => fsPromises.writeFile(p, d, o),
+      stat: (p) => fsPromises.stat(p),
+      lstat: (p) => fsPromises.lstat(p),
+      realpath: (p) => fsPromises.realpath(p),
+      readlink: (p) => fsPromises.readlink(p),
+      rename: (o, d) => fsPromises.rename(o, d),
+      unlink: (p) => fsPromises.unlink(p),
+    };
+    const providerDirFh = await uringFs.open(
+      sandboxDir,
+      fs.constants.O_RDONLY | fs.constants.O_DIRECTORY,
+      { fallback: customProvider }
+    );
+    try {
+      await uringFs.writeFiles([['sub/provider_fh_batch.txt', 'hello-provider-fh']], {
+        beneath: providerDirFh,
+      });
+      const [readBack] = await uringFs.readFiles(['sub/provider_fh_batch.txt'], {
+        beneath: providerDirFh,
+        encoding: 'utf8',
+      });
+      assert.equal(readBack, 'hello-provider-fh');
+      const [st] = await uringFs.statFiles(['sub/provider_fh_batch.txt'], {
+        beneath: providerDirFh,
+      });
+      assert.equal(st.isFile(), true);
+      assert.equal(st.size, 17);
+    } finally {
+      await providerDirFh.close();
+    }
+
+    // 5. readFileBeneath(dirFh, ..., { signal }) aborted mid-flight + immediate dirFh.close()
+    const dirFh = await uringFs.open(sandboxDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+    const ac = new AbortController();
+    const readP = uringFs.readFileBeneath(dirFh, 'sub/large.bin', { signal: ac.signal });
+    ac.abort();
+    const closeP = dirFh.close();
+    await assert.rejects(() => readP, (err) => err.name === 'AbortError' || err.code === 'ABORT_ERR');
+    await closeP;
+  });
 });

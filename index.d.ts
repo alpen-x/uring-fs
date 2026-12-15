@@ -520,39 +520,6 @@ export class UringDirent<NameT extends string | Buffer = string> {
   isSocket(): boolean;
 }
 
-export interface UringBigIntStats {
-  readonly dev: bigint;
-  readonly rdev: bigint;
-  readonly size: bigint;
-  readonly mode: bigint;
-  readonly uid: bigint;
-  readonly gid: bigint;
-  readonly ino: bigint;
-  readonly nlink: bigint;
-  readonly blksize: bigint;
-  readonly blocks: bigint;
-  readonly atimeMs: bigint;
-  readonly mtimeMs: bigint;
-  readonly ctimeMs: bigint;
-  readonly birthtimeMs: bigint;
-  readonly atimeNs: bigint;
-  readonly mtimeNs: bigint;
-  readonly ctimeNs: bigint;
-  readonly birthtimeNs: bigint;
-  readonly atime: Date;
-  readonly mtime: Date;
-  readonly ctime: Date;
-  readonly birthtime: Date;
-
-  isFile(): boolean;
-  isDirectory(): boolean;
-  isSymbolicLink(): boolean;
-  isBlockDevice(): boolean;
-  isCharacterDevice(): boolean;
-  isFIFO(): boolean;
-  isSocket(): boolean;
-}
-
 export function stat(path: PathLike, options: UringStatOptions & { bigint: true }): Promise<UringBigIntStats>;
 export function stat(path: PathLike, options?: UringStatOptions): Promise<UringStats>;
 

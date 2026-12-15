@@ -143,7 +143,7 @@ static inline void RenameAtomicBatchOnRing(
     uint64_t cqes = 0;
 
     RunRingItemBatch(
-        &w.ring,
+        w,
         entries.size(),
         stop_flag,
         &sqes,

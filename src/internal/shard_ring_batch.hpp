@@ -5,7 +5,7 @@
 
 template <typename PrepFn, typename OnCqeFn, typename OnFatalFn>
 static inline void RunRingItemBatch(
-    struct io_uring* ring,
+    ShardWorker& w,
     size_t total,
     const std::atomic<bool>& stop_flag,
     uint64_t* out_sqes,
@@ -16,6 +16,7 @@ static inline void RunRingItemBatch(
     OnFatalFn&& on_fatal
 ) {
     if (total == 0) return;
+    struct io_uring* ring = &w.ring;
 
     InplaceVector<uint32_t, SHARD_MAX_CHAINS> free_slots;
     for (uint32_t s = 0; s < SHARD_MAX_CHAINS; ++s) {
@@ -51,7 +52,7 @@ static inline void RunRingItemBatch(
             if (stop_flag.load(std::memory_order_acquire)) break;
         }
         if (URING_UNLIKELY(sret < 0)) {
-            (void)DrainRingForShutdown(ring, in_flight, 250);
+            (void)AbortShardRingAfterError(w, in_flight, stop_flag);
             int fatal_err = (sret == -EINTR) ? ECANCELED : -sret;
             for (uint32_t k = 0; k < SHARD_MAX_CHAINS; ++k) {
                 if (slot_active[k]) {

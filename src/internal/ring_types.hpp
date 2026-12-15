@@ -183,7 +183,8 @@ struct RingStats {
 // may still DMA into user buffers after close(). Submits every pending SQE plus an ASYNC_CANCEL(ANY|ALL),
 // then reaps CQEs until all `in_flight` completions arrived or `timeout_ms` elapsed.
 // Returns true only when the ring is fully quiescent and request buffers are safe to free.
-inline bool DrainRingForShutdown(struct io_uring* r, uint32_t in_flight, int timeout_ms) {
+template <typename OnCqeFn>
+inline bool DrainRingForShutdown(struct io_uring* r, uint32_t in_flight, int timeout_ms, OnCqeFn&& on_cqe) {
     if (!r || in_flight == 0) return true;
     static constexpr __u64 SHUTDOWN_CANCEL_TAG = ~0ULL - 1ULL;
     struct io_uring_sqe* sqe = io_uring_get_sqe(r);
@@ -206,8 +207,7 @@ inline bool DrainRingForShutdown(struct io_uring* r, uint32_t in_flight, int tim
         do {
             sret = io_uring_submit(r);
         } while (sret == -EINTR);
-        if (sret < 0) return false;
-        if (sret == 0 && io_uring_sq_ready(r) == 0) break;
+        if (sret <= 0) return false;
     }
 
     const bool has_ext_arg = (r->features & IORING_FEAT_EXT_ARG) != 0;
@@ -236,8 +236,10 @@ inline bool DrainRingForShutdown(struct io_uring* r, uint32_t in_flight, int tim
                 do {
                     pret = ::poll(&pfd, 1, poll_ms);
                 } while (pret < 0 && errno == EINTR);
-                if (pret <= 0) return false;
+                if (pret < 0) return false;
+                if (pret == 0) continue;
                 wret = io_uring_peek_cqe(r, &cqe);
+                if (wret == -EAGAIN) continue;
             }
             if (wret < 0 || cqe == nullptr) return false;
         }
@@ -248,12 +250,19 @@ inline bool DrainRingForShutdown(struct io_uring* r, uint32_t in_flight, int tim
             total_seen++;
             if (cqe->user_data != LIBURING_UDATA_TIMEOUT) {
                 real_seen++;
+                if (cqe->user_data != SHUTDOWN_CANCEL_TAG) {
+                    on_cqe(static_cast<uint64_t>(cqe->user_data), static_cast<int32_t>(cqe->res));
+                }
             }
         }
         io_uring_cq_advance(r, total_seen);
         expected = (real_seen >= expected) ? 0U : (expected - real_seen);
     }
     return true;
+}
+
+inline bool DrainRingForShutdown(struct io_uring* r, uint32_t in_flight, int timeout_ms) {
+    return DrainRingForShutdown(r, in_flight, timeout_ms, [](uint64_t, int32_t) {});
 }
 
 #endif // URING_FS_INTERNAL_RING_TYPES_HPP

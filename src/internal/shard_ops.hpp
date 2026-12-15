@@ -93,7 +93,7 @@ static inline void RunShardRead(uint32_t shard_id, ShardWorker& w, ShardedBatchJ
             if (stop_flag.load(std::memory_order_acquire)) break;
         }
         if (sret < 0) {
-            (void)DrainRingForShutdown(&w.ring, in_flight_cqes, 250);
+            (void)AbortShardRingAfterError(w, in_flight_cqes, stop_flag);
             int fatal_err = (sret == -EINTR) ? ECANCELED : -sret;
             for (uint32_t k = 0; k < max_chains; ++k) {
                 if (slots[k].active) {
@@ -120,6 +120,7 @@ static inline void RunShardRead(uint32_t shard_id, ShardWorker& w, ShardedBatchJ
             count++;
             cqes++;
             uint32_t slot = static_cast<uint32_t>(io_uring_cqe_get_data64(cqe));
+            if (URING_UNLIKELY(slot >= max_chains)) continue;
             int res = cqe->res;
             ShardChainSlot& st = slots[slot];
             int cur_stage = st.stage++;
@@ -323,7 +324,7 @@ static inline void RunShardWriteCore(
             if (stop_flag.load(std::memory_order_acquire)) break;
         }
         if (sret < 0) {
-            (void)DrainRingForShutdown(&w.ring, in_flight_cqes, 250);
+            (void)AbortShardRingAfterError(w, in_flight_cqes, stop_flag);
             int fatal_err = (sret == -EINTR) ? ECANCELED : -sret;
             for (uint32_t k = 0; k < SHARD_MAX_CHAINS; ++k) {
                 if (slots[k].active) {
@@ -350,6 +351,7 @@ static inline void RunShardWriteCore(
             count++;
             cqes++;
             uint32_t slot = static_cast<uint32_t>(io_uring_cqe_get_data64(cqe));
+            if (URING_UNLIKELY(slot >= SHARD_MAX_CHAINS)) continue;
             int res = cqe->res;
             ShardChainSlot& st = slots[slot];
             int cur_stage = st.stage++;

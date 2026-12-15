@@ -96,6 +96,31 @@ struct alignas(64) ShardWorker {
     }
 };
 
+template <typename OnCqeFn>
+static inline bool AbortShardRingAfterError(
+    ShardWorker& w,
+    uint32_t in_flight,
+    const std::atomic<bool>& stop_flag,
+    OnCqeFn&& on_cqe
+) {
+    bool drained = DrainRingForShutdown(&w.ring, in_flight, 250, std::forward<OnCqeFn>(on_cqe));
+    if (!drained) {
+        w.ring_ok = false;
+        w.direct_ok = false;
+    } else if (!stop_flag.load(std::memory_order_acquire)) {
+        w.ExitRing();
+    }
+    return drained;
+}
+
+static inline bool AbortShardRingAfterError(
+    ShardWorker& w,
+    uint32_t in_flight,
+    const std::atomic<bool>& stop_flag
+) {
+    return AbortShardRingAfterError(w, in_flight, stop_flag, [](uint64_t, int32_t) {});
+}
+
 static inline int OpenShardFallbackFd(
     const ShardedBatchJob* job,
     const char* target_path,

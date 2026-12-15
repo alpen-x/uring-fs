@@ -123,7 +123,7 @@ static inline void BatchStatDirEntriesOnRing(
     unsigned mask = STATX_BASIC_STATS | STATX_BTIME;
 
     RunRingItemBatch(
-        &w.ring,
+        w,
         need_stat.size(),
         stop_flag,
         sqes,

@@ -83,7 +83,9 @@ static inline void RunShardStatxOpenat2(
                 if (stop_flag.load(std::memory_order_acquire)) break;
             }
             if (sret < 0) {
-                (void)DrainRingForShutdown(&w.ring, rem, 250);
+                (void)AbortShardRingAfterError(w, rem, stop_flag, [](uint64_t, int32_t res) {
+                    if (res >= 0) ::close(res);
+                });
                 int fatal_err = (sret == -EINTR) ? ECANCELED : -sret;
                 for (size_t k = 0; k < wave; ++k) {
                     if (opened_fds[k] >= 0) {
@@ -110,11 +112,13 @@ static inline void RunShardStatxOpenat2(
                 cqes++;
                 open_reaped++;
                 size_t k = static_cast<size_t>(io_uring_cqe_get_data64(cqe));
+                if (URING_UNLIKELY(k >= wave)) continue;
                 int res = cqe->res;
                 if (res >= 0) {
                     opened_fds[k] = res;
                 } else if (IsRetryableRingErrno(-res)) {
                     FinishStatxFallback(job, job->items[my_indices[base + k]], &job->stat_packed[my_indices[base + k] * STAT_PACKED_STRIDE]);
+                    open_failed_sync[k] = true;
                 } else {
                     PackStatErrorToDoubles(-res, BATCH_SYS_OPENAT2, &job->stat_packed[my_indices[base + k] * STAT_PACKED_STRIDE]);
                 }
@@ -156,10 +160,15 @@ static inline void RunShardStatxOpenat2(
                 if (stop_flag.load(std::memory_order_acquire)) break;
             }
             if (sret < 0) {
-                (void)DrainRingForShutdown(&w.ring, rem, 250);
+                bool drained = AbortShardRingAfterError(w, rem, stop_flag, [&](uint64_t tag, int32_t res) {
+                    if ((tag & 1ULL) == 1ULL && res != -ECANCELED) {
+                        size_t k = static_cast<size_t>(tag >> 1ULL);
+                        if (k < wave) opened_fds[k] = -1;
+                    }
+                });
                 int fatal_err = (sret == -EINTR) ? ECANCELED : -sret;
                 for (size_t k = 0; k < wave; ++k) {
-                    if (opened_fds[k] >= 0) {
+                    if (drained && opened_fds[k] >= 0) {
                         close(opened_fds[k]);
                         opened_fds[k] = -1;
                     }
@@ -184,6 +193,7 @@ static inline void RunShardStatxOpenat2(
                 stat_reaped++;
                 uint64_t tag = io_uring_cqe_get_data64(cqe);
                 size_t k = static_cast<size_t>(tag >> 1ULL);
+                if (URING_UNLIKELY(k >= wave)) continue;
                 if ((tag & 1ULL) == 0ULL) {
                     stat_pending[k] = false;
                     double* dst = &job->stat_packed[my_indices[base + k] * STAT_PACKED_STRIDE];
@@ -262,7 +272,7 @@ static inline void RunShardStatx(
     uint64_t cqes = 0;
 
     RunRingItemBatch(
-        &w.ring,
+        w,
         my_indices.size(),
         stop_flag,
         &sqes,
