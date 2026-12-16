@@ -11,7 +11,7 @@ In Node.js, network I/O is non-blocking via `epoll`, but regular file I/O (`node
 When a server performs CPU-bound thread-pool work (such as password hashing, TLS/crypto, or Gzip/Brotli compression), `fs.promises.readFile` stalls in the queue waiting for a worker thread.
 
 **`uring-fs`** solves this by:
-1. **100% Asynchronous Kernel State Machine:** Executes `openat`, `statx`, `read`, `write`, `splice`, `fsync`, `renameat`, `symlinkat`, `linkat`, `mkdirat`, `unlinkat`, and `close` entirely inside the Linux kernel's `io_uring` submission/completion rings (`SQ`/`CQ`), using **zero `libuv` worker threads**.
+1. **100% Asynchronous Kernel State Machine:** Executes `openat`, `openat2`, `statx`, `read`, `write`, `splice`, `fsync`, `renameat`, `symlinkat`, `linkat`, `mkdirat`, `unlinkat`, `async_cancel`, and `close` entirely inside the Linux kernel's `io_uring` submission/completion rings (`SQ`/`CQ`), using **zero `libuv` worker threads**.
 2. **Direct File Descriptors (`io_uring_register_files_sparse`) & Kernel Operation Chaining (`IOSQE_IO_LINK`):**
    - Registers a 1,024-slot in-kernel Direct File Descriptor table (`IOSQE_FIXED_FILE`), completely bypassing the POSIX process file descriptor table (`/proc/self/fd`) and eliminating kernel `files_struct` lock contention.
    - Chains multi-step lifecycles (`OPENAT_DIRECT` ➔ `WRITE` [➔ `FSYNC`] ➔ `CLOSE_DIRECT`, and linked `READ` pipelines) inside the kernel via `IOSQE_IO_LINK` in a single submission without returning to user space between steps.
@@ -185,12 +185,14 @@ const slices = await readBatchAt('weights.bin', [
   [8192, 2048],
 ]);
 
-// 2. Persistent UringFileHandle (1-SQE operations, Symbol.asyncDispose):
+// 2. Persistent UringFileHandle (1-SQE operations, Symbol.asyncDispose, POSIX helpers):
 {
   await using fh = await open('data.bin', 'r+');
+  console.log(fh.path);
   await fh.write(Buffer.from('Header'), 0, 6, 0); // Exactly 1 SQE!
   const { bytesRead } = await fh.read(Buffer.alloc(6), 0, 6, 0);
   const st = await fh.stat();
+  await fh.chmod(0o640); // also fh.truncate(), fh.chown(), fh.utimes()
   await fh.sync();
   // Automatically closed on scope exit with zero descriptor leaks!
 }
@@ -209,11 +211,13 @@ await fallocate('large_database.db', 0, 1024 * 1024 * 1024); // 1 GB preallocate
 await fadvise('large_database.db', 0, 1024 * 1024 * 1024, POSIX_FADV_WILLNEED);
 
 // 6. v1.5.0 Kernel Sandbox Confinement (IORING_OP_OPENAT2 + RESOLVE_BENEATH):
-import { openBeneath, readFiles, statFiles, readdir, rm, RESOLVE_BENEATH } from 'uring-fs';
+import { openBeneath, readFiles, writeFiles, statFiles, readdir, rm, getRingStatus, probeRingRestriction, RESOLVE_BENEATH } from 'uring-fs';
 
 await using rootFh = await open('/srv/workspace', 'r');
 await using safeFh = await openBeneath(rootFh, 'nested/config.json', 'r', { resolve: RESOLVE_BENEATH });
 const confinedBatch = await readFiles(['a.txt', 'b.txt'], { beneath: rootFh });
+await writeFiles([['nested/out.json', '{}']], { beneath: rootFh, atomic: true });
+// Ring opcode sandbox: getRingStatus() / probeRingRestriction() (IORING_REGISTER_RESTRICTIONS locks 22 fs opcodes, blocking socket with -EACCES)
 
 // 7. v1.5.0 4-Shard Stat Batch & Off-libuv Directory Traversal with Inline Statx:
 const statsBatch = await statFiles(['a.txt', 'missing.txt'], { throwOnError: false, bigint: true });

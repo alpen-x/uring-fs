@@ -5,7 +5,7 @@ All notable changes to `uring-fs` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.5.0] - Unreleased
+## [1.5.0] - 2026-12-16
 
 ### Added
 - **Kernel-Level Sandbox Confinement (`IORING_OP_OPENAT2` & `RESOLVE_*`):**
@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Per-Shard Wakeups & Microtask Auto-Batching (`sharded_ring_pool.hpp`, `ops_posix.js`, `posix_offload.hpp`):** Replaced `cv_work_.notify_all()` thundering herd with per-shard `cv_shards_[SHARD_COUNT]` (`notify_one()`), added stack-buffer fast-paths for `readlink`/`realpath`, and added microtask auto-batching (`readlinkBatch` / `realpathBatch`) across 4 shards.
 - **NUL-Delimited String Slab & Lazy `UringStats` Dates (`shard_complete.hpp`, `ops_dir.js`, `lib/stats.js`):** Packed `readdir` names and parent paths into a single NUL-delimited `Napi::String` (eliminating `N` per-entry N-API crossings), eliminated intermediate objects in `UringStats.fromPacked()`, and converted `atime`/`mtime`/`ctime`/`birthtime` to lazy prototype getters/setters.
 - **Contiguous Write Staging Slab & 1-SQE `lstatFiles({ beneath })` Fast-Path (`napi_ops_batch.hpp`, `shard_stat_ops.hpp`, `openat2_ops.hpp`):** Replaced per-item write staging allocations with a single contiguous `write_slab`, added a 1-SQE `statx(dir_fd, name, AT_SYMLINK_NOFOLLOW)` fast-path for direct children in `lstatFiles({ beneath })`, and added C++ boundary guards (`ParseRelPathArg` NUL-byte check, negative `resolveFlags` `RangeError`, `DoubleSecToTimespec` `time_t` clamping, and `io_uring_sq_space_left` pre-check).
+- **Atomic Confinement & Sandbox Hardening (`shard_atomic_write.hpp`, `shard_ops.hpp`, `lib/ops_beneath.js`, `lib/ops_batch.js`):** Pinned parent directories via `SYS_openat2(O_PATH | O_DIRECTORY)` with per-shard FD caching (`<= 256` wave bound) and duplicate-target rename serialization in `writeFiles({ beneath, atomic: true })`; enforced a mandatory `RESOLVE_BENEATH` floor when `resolve` omits `RESOLVE_BENEATH | RESOLVE_IN_ROOT`, rejected `RESOLVE_BENEATH | RESOLVE_IN_ROOT` (`EINVAL`) and `resolve > 0x3f`, and aligned `resolveFallbackBeneathPath` (`''`, trailing `/` & `/.`, intermediate `ENOTDIR`, `CustomProvider`) with Linux `openat2`.
+- **DMA-Safe Ring Teardown, Re-Entrancy & Container Resilience (`ring_types.hpp`, `ring_state.hpp`, `sharded_ring_pool.hpp`, `posix_offload.hpp`, `binding.gyp`):** Added `DrainRingForShutdown` (`IORING_ASYNC_CANCEL_ALL`, CQE FD cleanup observer, Linux 5.10 `poll()` fallback), `AbortShardRingAfterError` shard isolation, `NODE_API_SWALLOW_UNTHROWABLE_EXCEPTIONS` for mid-flight `worker.terminate()`, re-entrant `DrainCompleted()` / `ProcessCompletions` state clearing, linked `FSYNC`/`OP_WRITEV` retry continuation without double-write, and read-only ancestor (`EROFS`/`0o555`) tolerance in `MkdirRecursiveOnShard`.
+- **Batch Modularity, `UringFileHandle` Lifecycle & TypeScript `BigIntStats` (`lib/ops_batch.js`, `lib/file_handle.js`, `lib/stats.js`, `index.d.ts`):** Extracted `lib/ops_batch.js` with shared `128 MiB` byte-aware write chunking and atomic fallback for oversized entries; added `worker_thread` `fs.f*` fallbacks on `UringFileHandle` (`truncate`/`chmod`/`chown`/`utimes`), `#trackRawOp` abort-drain protection on `close()` and borrowed `dirFh` operations, linear abortable `rm()` retries, octal string `mode` parsing, exact BigInt nanosecond precision in `toStatNs`, and `UringBigIntStats` / `{ bigint: true }` TypeScript overloads.
 
 ## [1.4.0] - 2026-12-05
 
