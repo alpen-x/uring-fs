@@ -12,7 +12,7 @@
       "include_dirs": [
         "<!@(node -p \"require('node-addon-api').include\")"
       ],
-      "defines": [ "NAPI_DISABLE_CPP_EXCEPTIONS", "NAPI_VERSION=8" ],
+      "defines": [ "NAPI_DISABLE_CPP_EXCEPTIONS", "NODE_API_SWALLOW_UNTHROWABLE_EXCEPTIONS", "NAPI_VERSION=8" ],
       "conditions": [
         ["enable_fault_injection=='true'", {
           "defines": [ "URING_FS_ENABLE_FAULT_INJECTION=1" ]

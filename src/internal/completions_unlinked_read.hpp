@@ -110,7 +110,7 @@ static inline void HandleUnlinkedOpen(
             ScheduleStage(req);
             break;
         case OP_WRITE_FILE:
-            req->stage = (req->size == 0)
+            req->stage = (req->offset >= req->size)
                 ? (req->flush_after_write ? STAGE_FSYNC : STAGE_CLOSE)
                 : STAGE_WRITE;
             ScheduleStage(req);
@@ -146,7 +146,7 @@ static inline void HandleUnlinkedOpen(
             ScheduleStage(req);
             break;
         case OP_WRITEV:
-            req->stage = STAGE_WRITEV;
+            req->stage = (req->writev_completed && req->flush_after_write) ? STAGE_FSYNC : STAGE_WRITEV;
             ScheduleStage(req);
             break;
         case OP_FALLOCATE:
@@ -155,6 +155,11 @@ static inline void HandleUnlinkedOpen(
             break;
         case OP_FADVISE:
             req->stage = STAGE_FADVISE;
+            ScheduleStage(req);
+            break;
+        case OP_STAT:
+        case OP_LSTAT:
+            req->stage = STAGE_STATX;
             ScheduleStage(req);
             break;
         default:
@@ -172,6 +177,9 @@ static inline void HandleUnlinkedStatx(
             req->saved_errno = -res;
             req->failed_syscall = (req->op == OP_LSTAT) ? "lstat"
                 : (req->op == OP_FH_STAT) ? "fstat" : "stat";
+        }
+        if ((req->op == OP_STAT || req->op == OP_LSTAT) && req->fd >= 0) {
+            CloseRequestDescriptor(req);
         }
         finished_requests.push_back(req);
         return;

@@ -10,6 +10,8 @@ struct ShardChainSlot {
     BatchSyscallId err_sys = BATCH_SYS_OPEN;
     size_t io_bytes = 0;
     bool active = false;
+    bool opened_ok = false;
+    struct open_how how{};
 };
 
 struct alignas(64) ShardWorker {
@@ -94,12 +96,62 @@ struct alignas(64) ShardWorker {
     }
 };
 
+template <typename OnCqeFn>
+static inline bool AbortShardRingAfterError(
+    ShardWorker& w,
+    uint32_t in_flight,
+    const std::atomic<bool>& stop_flag,
+    OnCqeFn&& on_cqe
+) {
+    bool drained = DrainRingForShutdown(&w.ring, in_flight, 250, std::forward<OnCqeFn>(on_cqe));
+    if (!drained) {
+        w.ring_ok = false;
+        w.direct_ok = false;
+    } else if (!stop_flag.load(std::memory_order_acquire)) {
+        w.ExitRing();
+    }
+    return drained;
+}
+
+static inline bool AbortShardRingAfterError(
+    ShardWorker& w,
+    uint32_t in_flight,
+    const std::atomic<bool>& stop_flag
+) {
+    return AbortShardRingAfterError(w, in_flight, stop_flag, [](uint64_t, int32_t) {});
+}
+
+static inline int OpenShardFallbackFd(
+    const ShardedBatchJob* job,
+    const char* target_path,
+    int eff_flags,
+    mode_t mode,
+    int override_dir_fd = -1
+) {
+    if (job && job->use_openat2) {
+        struct open_how how{};
+        PopulateOpenHow(&how, eff_flags, mode, job->resolve_flags, false);
+        int dfd = (override_dir_fd >= 0) ? override_dir_fd : job->dir_fd;
+        long ret = -1;
+        do {
+            ret = syscall(SYS_openat2, dfd, target_path, &how, sizeof(how));
+        } while (ret < 0 && errno == EINTR);
+        return static_cast<int>(ret);
+    }
+    int fd = -1;
+    do {
+        fd = open(target_path, eff_flags | O_CLOEXEC, mode);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
 static inline void FinishReadFallback(
+    const ShardedBatchJob* job,
     BatchFileItem& item,
     ShardSlab& slab,
     int32_t shard_id
 ) {
-    ScopedFd fd(open(item.path.c_str(), O_RDONLY | O_CLOEXEC));
+    ScopedFd fd(OpenShardFallbackFd(job, item.path.c_str(), O_RDONLY, 0));
     if (fd.fd < 0) {
         item.saved_errno = errno;
         item.syscall_id = BATCH_SYS_OPEN;
@@ -179,6 +231,7 @@ static inline void FinishReadFallback(
 }
 
 static inline void FinishWriteFallback(
+    const ShardedBatchJob* job,
     BatchFileItem& item,
     int open_flags,
     mode_t mode,
@@ -190,7 +243,7 @@ static inline void FinishWriteFallback(
     if (already_opened) {
         eff_flags &= ~(O_CREAT | O_EXCL | O_TRUNC);
     }
-    ScopedFd fd(open(item.path.c_str(), eff_flags | O_CLOEXEC, mode));
+    ScopedFd fd(OpenShardFallbackFd(job, item.path.c_str(), eff_flags, mode, item.override_dir_fd));
     if (fd.fd < 0) {
         item.saved_errno = errno;
         item.syscall_id = BATCH_SYS_OPEN;

@@ -1,9 +1,9 @@
 #ifndef URING_FS_INTERNAL_SHARDED_RING_POOL_HPP
 #define URING_FS_INTERNAL_SHARDED_RING_POOL_HPP
 
-#include "shard_ops.hpp"
+#include "posix_offload.hpp"
 
-static inline uint32_t Fnv1aShard(const std::string& path) {
+[[nodiscard]] static inline uint32_t Fnv1aShard(std::string_view path) noexcept {
     uint32_t h = 2166136261U;
     for (char c : path) {
         h ^= static_cast<uint32_t>(static_cast<unsigned char>(c));
@@ -91,7 +91,27 @@ public:
                 shard_queues_[s].push_back(job);
             }
         }
-        cv_work_.notify_all();
+        for (uint32_t s = 0; s < SHARD_COUNT; ++s) {
+            cv_shards_[s].notify_one();
+        }
+    }
+
+    inline void SubmitSingleShard(ShardedBatchJob* job, uint32_t shard_id) {
+        job->pending_shards.store(1, std::memory_order_release);
+        active_batches_.fetch_add(1, std::memory_order_acq_rel);
+        if (async_handle_ != nullptr) {
+            uv_ref(reinterpret_cast<uv_handle_t*>(async_handle_));
+        }
+        {
+            std::lock_guard<std::mutex> lk(done_mtx_);
+            live_jobs_.insert(job);
+        }
+        uint32_t target = shard_id % SHARD_COUNT;
+        {
+            std::lock_guard<std::mutex> lk(work_mtx_);
+            shard_queues_[target].push_back(job);
+        }
+        cv_shards_[target].notify_one();
     }
 
     inline std::vector<ShardedBatchJob*> DrainCompleted() {
@@ -103,18 +123,19 @@ public:
                 live_jobs_.erase(job);
             }
         }
-        uint64_t remaining = active_batches_.load(std::memory_order_acquire);
-        if (remaining == 0 && async_handle_ != nullptr) {
-            uv_unref(reinterpret_cast<uv_handle_t*>(async_handle_));
+        if (!out.empty()) {
+            uint64_t drained = static_cast<uint64_t>(out.size());
+            uint64_t prev = active_batches_.fetch_sub(drained, std::memory_order_acq_rel);
+            if (prev <= drained && async_handle_ != nullptr) {
+                uv_unref(reinterpret_cast<uv_handle_t*>(async_handle_));
+            }
+        } else {
+            uint64_t remaining = active_batches_.load(std::memory_order_acquire);
+            if (remaining == 0 && async_handle_ != nullptr) {
+                uv_unref(reinterpret_cast<uv_handle_t*>(async_handle_));
+            }
         }
         return out;
-    }
-
-    inline void NotifyBatchResolved() {
-        uint64_t prev = active_batches_.fetch_sub(1, std::memory_order_acq_rel);
-        if (prev == 1 && async_handle_ != nullptr) {
-            uv_unref(reinterpret_cast<uv_handle_t*>(async_handle_));
-        }
     }
 
     inline bool ReinitRings(bool restrictions_enabled, bool require_restrictions) {
@@ -125,7 +146,9 @@ public:
         require_restrictions_ = require_restrictions;
         reinit_done_ = 0;
         reinit_gen_++;
-        cv_work_.notify_all();
+        for (uint32_t s = 0; s < SHARD_COUNT; ++s) {
+            cv_shards_[s].notify_one();
+        }
         cv_init_.wait(lk, [this]() { return reinit_done_ == SHARD_COUNT || stop_; });
         bool all_ok = !stop_;
         if (all_ok) {
@@ -150,7 +173,9 @@ public:
                 shard_queues_[s].clear();
             }
         }
-        cv_work_.notify_all();
+        for (uint32_t s = 0; s < SHARD_COUNT; ++s) {
+            cv_shards_[s].notify_one();
+        }
         cv_init_.notify_all();
         for (uint32_t s = 0; s < SHARD_COUNT; ++s) {
             if (workers_[s].thread.joinable()) {
@@ -182,7 +207,7 @@ private:
     std::unordered_set<ShardedBatchJob*> live_jobs_;
     std::mutex work_mtx_;
     std::mutex done_mtx_;
-    std::condition_variable cv_work_;
+    std::condition_variable cv_shards_[SHARD_COUNT];
     std::condition_variable cv_init_;
     uv_async_t* async_handle_ = nullptr;
     std::atomic<uint64_t> active_batches_{0};
@@ -222,7 +247,7 @@ private:
             bool next_req_restr = false;
             {
                 std::unique_lock<std::mutex> lk(work_mtx_);
-                cv_work_.wait(lk, [this, shard_id, local_reinit_gen]() {
+                cv_shards_[shard_id].wait(lk, [this, shard_id, local_reinit_gen]() {
                     return stop_ || local_reinit_gen != reinit_gen_ || !shard_queues_[shard_id].empty();
                 });
                 if (stop_) {
@@ -250,10 +275,23 @@ private:
             }
 
             if (job) {
-                if (job->is_write) {
-                    RunShardWrite(shard_id, w, job, stop_flag_);
-                } else {
-                    RunShardRead(shard_id, w, job, stop_flag_);
+                switch (job->kind) {
+                    case BATCH_JOB_WRITE:
+                        RunShardWrite(shard_id, w, job, stop_flag_);
+                        break;
+                    case BATCH_JOB_STATX:
+                        RunShardStatx(shard_id, w, job, stop_flag_);
+                        break;
+                    case BATCH_JOB_READDIR:
+                        RunShardReaddir(shard_id, w, job, stop_flag_);
+                        break;
+                    case BATCH_JOB_POSIX:
+                        RunShardPosix(shard_id, w, job, stop_flag_);
+                        break;
+                    case BATCH_JOB_READ:
+                    default:
+                        RunShardRead(shard_id, w, job, stop_flag_);
+                        break;
                 }
                 if (job->pending_shards.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     {

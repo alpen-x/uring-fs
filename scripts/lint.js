@@ -161,6 +161,7 @@ async function main() {
           '-std=c++17',
           '-O2',
           '-DNAPI_DISABLE_CPP_EXCEPTIONS',
+          '-DNODE_API_SWALLOW_UNTHROWABLE_EXCEPTIONS',
           '-DNAPI_VERSION=8',
           '-Wall',
           '-Wextra',

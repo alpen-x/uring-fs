@@ -4,8 +4,10 @@
 #include "ring_types.hpp"
 #include "ring_tables.hpp"
 #include "sharded_ring_pool.hpp"
+#include <unordered_map>
 
 struct RingContext {
+    static constexpr int SHUTDOWN_DRAIN_TIMEOUT_MS = 250;
     struct io_uring ring = {};
     bool ring_supported = false;
     bool restrictions_enabled_config = true;
@@ -41,6 +43,9 @@ struct RingContext {
     std::deque<IORequest*> pending_queue;
     std::deque<IORequest*> pending_pair2_queue;
     IORequest* live_requests_head = nullptr;
+    uint64_t next_cancel_token = 0;
+    uint64_t last_cancel_token = 0;
+    std::unordered_map<uint64_t, IORequest*> cancel_map;
     RingStats stats;
     uint32_t pending_uv_closes = 0;
     napi_async_cleanup_hook_handle async_cleanup_handle = nullptr;
@@ -90,57 +95,67 @@ struct RingContext {
         }
     }
 
-    inline void Shutdown(napi_env env, napi_async_cleanup_hook_handle cleanup_handle = nullptr) {
-        shutting_down = true;
+    template <typename HandleT>
+    inline void CloseUvHandle(HandleT*& handle) noexcept {
+        if (handle == nullptr) return;
+        HandleT* h = handle;
+        handle = nullptr;
+        h->data = this;
+        pending_uv_closes++;
+        uv_close(reinterpret_cast<uv_handle_t*>(h), OnUvHandleClosed);
+    }
+
+    inline void TeardownShardPool() {
         if (shard_pool) {
             shard_pool->StopThreads();
             uv_async_t* ah = shard_pool->TakeAsyncHandle();
-            if (ah != nullptr) {
-                ah->data = this;
-                pending_uv_closes++;
-                uv_close(reinterpret_cast<uv_handle_t*>(ah), OnUvHandleClosed);
-            }
+            CloseUvHandle(ah);
             shard_pool.reset();
         }
+    }
+
+    inline void Shutdown(napi_env env, napi_async_cleanup_hook_handle cleanup_handle = nullptr) {
+        shutting_down = true;
+        TeardownShardPool();
         if (handles_initialized) {
             if (flush_hooks_active) {
                 if (prepare_handle) uv_prepare_stop(prepare_handle);
                 if (check_handle) uv_check_stop(check_handle);
                 flush_hooks_active = false;
             }
-            if (prepare_handle) {
-                uv_prepare_t* h = prepare_handle;
-                prepare_handle = nullptr;
-                h->data = this;
-                pending_uv_closes++;
-                uv_close(reinterpret_cast<uv_handle_t*>(h), OnUvHandleClosed);
-            }
-            if (check_handle) {
-                uv_check_t* h = check_handle;
-                check_handle = nullptr;
-                h->data = this;
-                pending_uv_closes++;
-                uv_close(reinterpret_cast<uv_handle_t*>(h), OnUvHandleClosed);
-            }
-            if (poll_handle) {
-                uv_poll_t* h = poll_handle;
-                poll_handle = nullptr;
-                h->data = this;
-                uv_poll_stop(h);
-                pending_uv_closes++;
-                uv_close(reinterpret_cast<uv_handle_t*>(h), OnUvHandleClosed);
-            }
+            CloseUvHandle(prepare_handle);
+            CloseUvHandle(check_handle);
+            if (poll_handle) uv_poll_stop(poll_handle);
+            CloseUvHandle(poll_handle);
             handles_initialized = false;
         }
+        bool ring_quiescent = true;
         if (ring_supported) {
+            ring_quiescent = DrainRingForShutdown(&ring, in_flight_sqes, SHUTDOWN_DRAIN_TIMEOUT_MS, [](uint64_t user_data, int32_t res) {
+                if (user_data == 0) return;
+                IORequest* req = reinterpret_cast<IORequest*>(static_cast<uintptr_t>(user_data));
+                if (req->is_linked_chain) return;
+                if (req->stage == STAGE_CLOSE && res != -ECANCELED) {
+                    req->fd = -1;
+                } else if ((req->stage == STAGE_OPEN || req->stage == STAGE_OPEN_DIRFD || req->stage == STAGE_OPEN_DEST) && res >= 0) {
+                    ::close(res);
+                }
+            });
             io_uring_queue_exit(&ring);
             ring_supported = false;
         }
         pending_pair2_queue.clear();
         pending_queue.clear();
-        while (live_requests_head != nullptr) {
-            delete live_requests_head;
+        if (ring_quiescent) {
+            while (live_requests_head != nullptr) {
+                delete live_requests_head;
+            }
+        } else {
+            // The kernel may still write into request buffers: leak them deliberately instead of a UAF.
+            live_requests_head = nullptr;
         }
+        cancel_map.clear();
+        last_cancel_token = 0;
         if (async_context != nullptr && env != nullptr) {
             napi_async_destroy(env, async_context);
             async_context = nullptr;
@@ -223,6 +238,9 @@ static inline bool AllocateReadBuffer(IORequest* req) {
         return true;
     }
     RingContext* ctx = req->ctx;
+    if (!ctx) {
+        return false;
+    }
     if (req->size <= ctx->default_optimistic_read_size && ctx->default_optimistic_read_size > 0) {
         req->buffer = ctx->optimistic_pool.Acquire(ctx->default_optimistic_read_size, ctx->default_optimistic_read_size);
         req->buffer_capacity = req->buffer ? ctx->default_optimistic_read_size : 0;
@@ -280,6 +298,8 @@ inline IORequest::IORequest(RingContext* c, Napi::Env e, OperationType o, Reques
     stx.stx_size = 0;
     prev_live = nullptr;
     if (ctx != nullptr) {
+        cancel_token = ++ctx->next_cancel_token;
+        ctx->cancel_map.emplace(cancel_token, this);
         next_live = ctx->live_requests_head;
         if (ctx->live_requests_head != nullptr) {
             ctx->live_requests_head->prev_live = this;
@@ -291,6 +311,10 @@ inline IORequest::IORequest(RingContext* c, Napi::Env e, OperationType o, Reques
 }
 
 inline IORequest::~IORequest() {
+    if (ctx != nullptr && cancel_token != 0) {
+        ctx->cancel_map.erase(cancel_token);
+        cancel_token = 0;
+    }
     if (prev_live != nullptr) {
         prev_live->next_live = next_live;
     } else if (ctx != nullptr && ctx->live_requests_head == this) {
@@ -317,7 +341,8 @@ inline IORequest::~IORequest() {
         }
     }
     if (owns_descriptor) {
-        if (direct_slot >= 0 && ctx != nullptr && ctx->ring_supported && ctx->direct_slots.supported) {
+        if (direct_slot >= 0 && direct_slot < DIRECT_FD_TABLE_SIZE &&
+            ctx != nullptr && ctx->ring_supported && ctx->direct_slots.supported) {
             int empty_fd = -1;
             io_uring_register_files_update(&ctx->ring, static_cast<unsigned>(direct_slot), &empty_fd, 1);
             ctx->direct_slots.Free(direct_slot);
@@ -331,6 +356,11 @@ inline IORequest::~IORequest() {
             close(dest_fd);
             dest_fd = -1;
         }
+    }
+    if (owns_dir_fd && dir_fd >= 0) {
+        close(dir_fd);
+        dir_fd = AT_FDCWD;
+        owns_dir_fd = false;
     }
     if (pipefd[0] >= 0) {
         close(pipefd[0]);

@@ -91,9 +91,12 @@ static inline void HandleLinkedWriteFile(
             req->offset += static_cast<size_t>(res);
         }
     } else if (req->flush_after_write && cqe_idx == close_idx - 1) {
-        if (res < 0 && req->saved_errno == 0 && -res != ECANCELED) {
-            req->saved_errno = -res;
-            req->failed_syscall = (req->fsync_flags & IORING_FSYNC_DATASYNC) ? "fdatasync" : "fsync";
+        if (res < 0) {
+            ClassifyLinkedMiddleError(
+                req,
+                res,
+                (req->fsync_flags & IORING_FSYNC_DATASYNC) ? "fdatasync" : "fsync"
+            );
         }
     } else if (cqe_idx == close_idx) {
         RecordLinkedCloseResult(req, res);
@@ -105,7 +108,9 @@ static inline void HandleLinkedWriteFile(
     if (req->open_succeeded && req->saved_errno == 0 && (req->needs_retry || req->offset < req->size)) {
         req->needs_retry = false;
         if (req->close_canceled) {
-            req->stage = STAGE_WRITE;
+            req->stage = (req->offset >= req->size)
+                ? (req->flush_after_write ? STAGE_FSYNC : STAGE_CLOSE_DIRECT)
+                : STAGE_WRITE;
             ScheduleStage(req);
         } else {
             req->open_flags = O_WRONLY | (req->open_flags & (O_APPEND | O_SYNC | O_DSYNC));
@@ -209,6 +214,17 @@ static inline void HandleLinkedReadFile(
             EnqueueAsyncCloseDirect(req->ctx, req->direct_slot);
             req->direct_slot = -1;
             finished_requests.push_back(req);
+        } else if (req->use_openat2) {
+            if (req->buffer) {
+                req->ctx->optimistic_pool.Release(req->buffer, req->buffer_capacity, req->ctx->default_optimistic_read_size);
+                req->buffer = nullptr;
+                req->buffer_capacity = 0;
+            }
+            req->close_canceled = true;
+            req->optimistic_read_size = 0;
+            req->size = 0;
+            req->offset = 0;
+            RetryLinkedViaUnlinkedOpen(req);
         } else {
             req->stage = STAGE_STATX;
             ScheduleStage(req);
@@ -220,15 +236,23 @@ static inline void HandleLinkedReadFile(
         if (cqe_idx == 0) {
             RecordLinkedOpenResult(req, res);
         } else if (cqe_idx == 1) {
-            if (res < 0 && req->saved_errno == 0 && -res != ECANCELED) {
-                req->saved_errno = -res;
-                req->failed_syscall = "stat";
+            if (res < 0) {
+                ClassifyLinkedMiddleError(req, res, "stat");
             }
         }
 
         if (req->pending_linked_cqes > 0) return;
 
         req->is_linked_chain = false;
+        if (req->open_succeeded && req->saved_errno == 0 && req->needs_retry) {
+            req->needs_retry = false;
+            if (req->direct_slot >= 0) {
+                EnqueueAsyncCloseDirect(req->ctx, req->direct_slot);
+                req->direct_slot = -1;
+            }
+            RetryLinkedViaUnlinkedOpen(req);
+            return;
+        }
         if (!req->open_succeeded || req->saved_errno != 0) {
             if (req->open_succeeded) {
                 EnqueueAsyncCloseDirect(req->ctx, req->direct_slot);
@@ -376,11 +400,17 @@ static inline void HandleLinkedSimpleOp(
             ClassifyLinkedMiddleError(req, res, syscall);
         } else if (req->op == OP_READV || req->op == OP_WRITEV) {
             req->size = static_cast<size_t>(res);
+            if (req->op == OP_WRITEV) {
+                req->writev_completed = true;
+            }
         }
     } else if (req->op == OP_WRITEV && req->flush_after_write && cqe_idx == 2) {
-        if (res < 0 && req->saved_errno == 0 && -res != ECANCELED) {
-            req->saved_errno = -res;
-            req->failed_syscall = (req->fsync_flags & IORING_FSYNC_DATASYNC) ? "fdatasync" : "fsync";
+        if (res < 0) {
+            ClassifyLinkedMiddleError(
+                req,
+                res,
+                (req->fsync_flags & IORING_FSYNC_DATASYNC) ? "fdatasync" : "fsync"
+            );
         }
     } else if (cqe_idx == close_idx) {
         RecordLinkedCloseResult(req, res);
@@ -391,6 +421,9 @@ static inline void HandleLinkedSimpleOp(
     req->is_linked_chain = false;
     if (req->open_succeeded && req->saved_errno == 0 && req->needs_retry) {
         req->needs_retry = false;
+        if (req->op == OP_WRITEV) {
+            req->open_flags &= ~(O_CREAT | O_EXCL | O_TRUNC);
+        }
         RetryLinkedViaUnlinkedOpen(req);
         return;
     }
@@ -404,6 +437,30 @@ static inline void HandleLinkedCqe(
 ) {
     int cqe_idx = req->linked_stage_index++;
     req->pending_linked_cqes--;
+
+    if (req->cancel_requested) {
+        if (cqe_idx == 0 && res >= 0 && req->stage == STAGE_OPEN) {
+            req->open_succeeded = true;
+        }
+        if (req->pending_linked_cqes > 0) {
+            return;
+        }
+        bool has_close_sqe = !(req->op == OP_READ_FILE && req->stage == STAGE_OPEN);
+        bool close_succeeded = has_close_sqe && (res >= 0);
+        req->is_linked_chain = false;
+        req->saved_errno = ECANCELED;
+        req->failed_syscall = "cancel";
+        if (req->direct_slot >= 0) {
+            if (req->open_succeeded && !close_succeeded) {
+                EnqueueAsyncCloseDirect(req->ctx, req->direct_slot);
+            } else {
+                req->ctx->direct_slots.Free(req->direct_slot);
+            }
+            req->direct_slot = -1;
+        }
+        finished_requests.push_back(req);
+        return;
+    }
 
     switch (req->op) {
         case OP_WRITE_FILE:

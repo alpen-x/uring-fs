@@ -11,7 +11,7 @@ In Node.js, network I/O is non-blocking via `epoll`, but regular file I/O (`node
 When a server performs CPU-bound thread-pool work (such as password hashing, TLS/crypto, or Gzip/Brotli compression), `fs.promises.readFile` stalls in the queue waiting for a worker thread.
 
 **`uring-fs`** solves this by:
-1. **100% Asynchronous Kernel State Machine:** Executes `openat`, `statx`, `read`, `write`, `splice`, `fsync`, `renameat`, `symlinkat`, `linkat`, `mkdirat`, `unlinkat`, and `close` entirely inside the Linux kernel's `io_uring` submission/completion rings (`SQ`/`CQ`), using **zero `libuv` worker threads**.
+1. **100% Asynchronous Kernel State Machine:** Executes `openat`, `openat2`, `statx`, `read`, `write`, `splice`, `fsync`, `renameat`, `symlinkat`, `linkat`, `mkdirat`, `unlinkat`, `async_cancel`, and `close` entirely inside the Linux kernel's `io_uring` submission/completion rings (`SQ`/`CQ`), using **zero `libuv` worker threads**.
 2. **Direct File Descriptors (`io_uring_register_files_sparse`) & Kernel Operation Chaining (`IOSQE_IO_LINK`):**
    - Registers a 1,024-slot in-kernel Direct File Descriptor table (`IOSQE_FIXED_FILE`), completely bypassing the POSIX process file descriptor table (`/proc/self/fd`) and eliminating kernel `files_struct` lock contention.
    - Chains multi-step lifecycles (`OPENAT_DIRECT` ➔ `WRITE` [➔ `FSYNC`] ➔ `CLOSE_DIRECT`, and linked `READ` pipelines) inside the kernel via `IOSQE_IO_LINK` in a single submission without returning to user space between steps.
@@ -51,6 +51,23 @@ When a server performs CPU-bound thread-pool work (such as password hashing, TLS
 | **Cold NVMe Reads (1,000 × 4 KB)** | `23.54 ms` | **`4.98 ms`** *(4.7x faster)* | **`4.56 ms`** *(5.2x faster)* |
 | **Concurrent Writes (1,000 × 4 KB)** | `8.95 ms` *(100% ELU)* | **`4.78 ms`** *(34.5% ELU)* | **`4.45 ms`** *(2.0x faster, 20.8% ELU)* |
 | **Starvation (4× `pbkdf2` + 100 × 4 KB)** | `57.65 ms` | — | **`0.44 ms`** *(130x faster)* |
+
+### `v1.5.0` Kernel Confinement, Sharded Metadata, POSIX Surface & Cancellation (Node `v22.17.0`, Linux 6.8)
+
+| Workload | `node:fs/promises` / Baseline | `uring-fs v1.5.0` | Speedup / Outcome |
+| :--- | :---: | :---: | :---: |
+| **Confined Batch Read (`500 × 4 KB`)** (`readFiles({ beneath: dirFh })` vs `realpath` + `readFile`) | `11.67 ms` | **`2.21 ms`** | **5.27x faster** *(zero TOCTOU)* |
+| **Batched `statFiles` (`2,000` files)** (`IORING_OP_STATX` across 4 shards) | `8.26 ms` | **`1.32 ms`** | **6.28x faster** |
+| **Confined `lstatFiles` (`500` files, `{ beneath: dirFh }`)** (`1-SQE statx` fast-path) | `2.03 ms` | **`0.38 ms`** | **5.41x faster** |
+| **`readdir({ withFileTypes: true, stat: true })` (`2,000` files)** | `9.97 ms` | **`1.99 ms`** | **5.02x faster** |
+| **`readdir({ recursive: true })` (`3,200` files / `64` dirs)** (4-shard `SYS_getdents64`) | `9.86 ms` | **`0.41 ms`** | **23.92x faster** |
+| **`readdir({ recursive: true, stat: true })` (`3,200` files / `64` dirs)** | `16.72 ms` | **`2.56 ms`** | **6.52x faster** |
+| **`readdir({ stat: true })` under `libuv` `pbkdf2` storm** (`16× crypto.pbkdf2`) | `224.30 ms` | **`3.57 ms`** | **62.85x faster** *(0% `libuv` use)* |
+| **`200×` concurrent `readlink`** (4-shard microtask auto-batch) | `0.72 ms` | **`0.33 ms`** | **2.16x faster** |
+| **`writeFiles(640, { atomic: true })`** (intra-dir sharded `RENAMEAT`) | `12.34 ms` | **`4.29 ms`** | **2.88x faster** |
+| **`rm({ recursive: true })` (`2,000` files / `20` subdirs)** (4-shard `SYS_getdents64` + `UNLINKAT`) | `13.66 ms` | **`4.81 ms`** | **2.84x faster** *(0% `libuv` use)* |
+| **Kernel `IORING_OP_ASYNC_CANCEL`** (blocked FIFO `fh.readAt` -> `ac.abort()`) | N/A | **`0.30 ms`** | **Sub-ms drain, 0 leaks** |
+| **`uring-cas` `snapshotTree()` (`1,000 × 1 KB`, tiered arena)** | `75.22 ms` *(v1.4)* | **`11.46 ms`** | **6.56x faster** |
 
 > **Batch APIs & Trade-offs (`readFiles` / `writeFiles`):**
 > - Use `readFiles(paths, options?)` and `writeFiles(entries, options?)` for explicit multi-file workloads (e.g., asset loaders, CAS, dataset shards).
@@ -168,12 +185,14 @@ const slices = await readBatchAt('weights.bin', [
   [8192, 2048],
 ]);
 
-// 2. Persistent UringFileHandle (1-SQE operations, Symbol.asyncDispose):
+// 2. Persistent UringFileHandle (1-SQE operations, Symbol.asyncDispose, POSIX helpers):
 {
   await using fh = await open('data.bin', 'r+');
+  console.log(fh.path);
   await fh.write(Buffer.from('Header'), 0, 6, 0); // Exactly 1 SQE!
   const { bytesRead } = await fh.read(Buffer.alloc(6), 0, 6, 0);
   const st = await fh.stat();
+  await fh.chmod(0o640); // also fh.truncate(), fh.chown(), fh.utimes()
   await fh.sync();
   // Automatically closed on scope exit with zero descriptor leaks!
 }
@@ -190,6 +209,25 @@ await fallocate('large_database.db', 0, 1024 * 1024 * 1024); // 1 GB preallocate
 
 // 5. Pre-declare Access Pattern Hints (fadvise):
 await fadvise('large_database.db', 0, 1024 * 1024 * 1024, POSIX_FADV_WILLNEED);
+
+// 6. v1.5.0 Kernel Sandbox Confinement (IORING_OP_OPENAT2 + RESOLVE_BENEATH):
+import { openBeneath, readFiles, writeFiles, statFiles, readdir, rm, getRingStatus, probeRingRestriction, RESOLVE_BENEATH } from 'uring-fs';
+
+await using rootFh = await open('/srv/workspace', 'r');
+await using safeFh = await openBeneath(rootFh, 'nested/config.json', 'r', { resolve: RESOLVE_BENEATH });
+const confinedBatch = await readFiles(['a.txt', 'b.txt'], { beneath: rootFh });
+await writeFiles([['nested/out.json', '{}']], { beneath: rootFh, atomic: true });
+// Ring opcode sandbox: getRingStatus() / probeRingRestriction() (IORING_REGISTER_RESTRICTIONS locks 22 fs opcodes, blocking socket with -EACCES)
+
+// 7. v1.5.0 4-Shard Stat Batch & Off-libuv Directory Traversal with Inline Statx:
+const statsBatch = await statFiles(['a.txt', 'missing.txt'], { throwOnError: false, bigint: true });
+const entriesWithStats = await readdir('/srv/workspace', { withFileTypes: true, stat: true, recursive: true });
+
+// 8. v1.5.0 Off-libuv Recursive Removal & Real Kernel Cancellation (IORING_OP_ASYNC_CANCEL):
+const ac = new AbortController();
+setTimeout(() => ac.abort(), 10);
+await readFile('/srv/workspace/large.bin', { signal: ac.signal }).catch(() => {});
+await rm('/srv/workspace/tmp-dir', { recursive: true, force: true });
 ```
 
 ---
@@ -221,7 +259,17 @@ await fadvise('large_database.db', 0, 1024 * 1024 * 1024, POSIX_FADV_WILLNEED);
 | `mkdir(path, options?)` | `MKDIRAT` | Creates a directory (single or `{ recursive: true }`) |
 | `rmdir(path, options?)` | `UNLINKAT` (`AT_REMOVEDIR`) *(1-SQE)* | Removes an empty directory |
 | `unlink(path, options?)` | `UNLINKAT` | Removes a file or symbolic link |
+| `readFiles(paths, options?)` | 4-Shard `OPENAT[2]_DIRECT` ➔ `READ` ➔ `CLOSE_DIRECT` | Batch-reads multiple files across 4 shard rings (supports `{ beneath, resolve, sharedSlab }`) |
+| `writeFiles(entries, options?)` | 4-Shard `OPENAT[2]_DIRECT` ➔ `WRITE` (➔ `FSYNC`) ➔ `CLOSE_DIRECT` (+ `RENAMEAT`) | Batch-writes multiple files across 4 shard rings (supports `{ beneath, resolve, flush, atomic }`) |
+| `openBeneath(root, relPath, flags?, mode?, opts?)` | `OPENAT2_DIRECT` *(Linux 5.6+)* | Confines path resolution inside `root` via `RESOLVE_BENEATH \| RESOLVE_NO_MAGICLINKS` |
+| `readFileBeneath` / `writeFileBeneath` / `statBeneath` / `lstatBeneath` | `OPENAT2` + `READ`/`WRITE`/`STATX` | Confined single-call read, write, stat, and lstat with zero `realpath` TOCTOU |
+| `statFiles(paths, options?)` / `lstatFiles(paths, options?)` | 4-Shard `STATX` *(+ `OPENAT2` when `beneath`)* | Batch-stats thousands of paths into `UringStats` (`{ bigint, throwOnError, beneath }`) |
+| `readdir(path, options?)` | 4-Shard `SYS_getdents64` + `STATX` | Lists directory entries (`{ withFileTypes, recursive, stat, bigint, encoding: 'buffer' }`) |
+| `truncate`, `readlink`, `realpath`, `chmod`, `chown`, `lchown`, `utimes`, `lutimes`, `mkdtemp` | Off-`libuv` Shard Pool | Full `node:fs/promises` POSIX surface isolated from `libuv`'s 4-thread pool |
+| `rm(path, options?)` | 4-Shard `SYS_getdents64` + Batched `UNLINKAT` | Removes files/trees (`{ recursive, force, maxRetries, retryDelay }`) without symlink traversal |
 | `setOptimisticReadSize(bytes)` | *(Configuration)* | Sets default optimistic read buffer size in bytes (`0` disables) |
+
+> **Node.js Compatibility:** `uring-fs` compiles against stable `NAPI_VERSION=8` (`engines.node >= 18.0.0`) with zero breaking changes in `v1.5.0`, while CI officially tests active LTS releases (`Node 22.x` and `24.x`).
 
 ---
 

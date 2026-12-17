@@ -5,8 +5,11 @@
 #include "internal/completions_linked.hpp"
 #include "internal/completions_stages.hpp"
 #include "internal/ring_loop.hpp"
+#include "internal/cancel_ops.hpp"
 #include "internal/napi_ops_path.hpp"
+#include "internal/openat2_ops.hpp"
 #include "internal/napi_ops_batch.hpp"
+#include "internal/napi_ops_posix.hpp"
 #include "internal/napi_ops_handle.hpp"
 
 Napi::Value IsSupported(const Napi::CallbackInfo& info) {
@@ -133,6 +136,7 @@ Napi::Value GetRingStats(const Napi::CallbackInfo& info) {
     obj.Set("allowedOpcodesCount", Napi::Number::New(env, ctx->restricted_opcodes_count));
     obj.Set("cqSize", Napi::Number::New(env, (ctx->ring_supported && ctx->ring.cq.kring_entries) ? static_cast<double>(*ctx->ring.cq.kring_entries) : 0.0));
     obj.Set("cqOverflows", Napi::Number::New(env, static_cast<double>(ctx->stats.cq_overflows)));
+    obj.Set("cancelRequests", Napi::Number::New(env, static_cast<double>(ctx->stats.cancel_requests)));
     return obj;
 }
 
@@ -211,13 +215,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
                     ctx->restrictions_enabled_config,
                     ctx->ring_restrictions_supported
                 )) {
-                    uv_async_t* ah = ctx->shard_pool->TakeAsyncHandle();
-                    if (ah != nullptr) {
-                        ah->data = ctx;
-                        ctx->pending_uv_closes++;
-                        uv_close(reinterpret_cast<uv_handle_t*>(ah), RingContext::OnUvHandleClosed);
-                    }
-                    ctx->shard_pool.reset();
+                    ctx->TeardownShardPool();
                 }
             }
             napi_add_async_cleanup_hook(env, AsyncCleanupModule, ctx, nullptr);
@@ -264,6 +262,8 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("isSupported", Napi::Function::New(env, IsSupported));
     exports.Set("getUnsupportedReason", Napi::Function::New(env, GetUnsupportedReason));
     exports.Set("getRingStats", Napi::Function::New(env, GetRingStats));
+    exports.Set("getLastCancelToken", Napi::Function::New(env, GetLastCancelToken));
+    exports.Set("cancelRequest", Napi::Function::New(env, CancelRequestUring));
 #ifdef URING_FS_ENABLE_FAULT_INJECTION
     exports.Set("setFaultInjection", Napi::Function::New(env, SetFaultInjection));
 #endif
@@ -272,6 +272,29 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("isShardPoolAvailable", Napi::Function::New(env, IsShardPoolAvailable));
     exports.Set("readFilesBatch", Napi::Function::New(env, ReadFilesBatchUring));
     exports.Set("writeFilesBatch", Napi::Function::New(env, WriteFilesBatchUring));
+    exports.Set("statFilesBatch", Napi::Function::New(env, StatFilesBatchUring));
+    exports.Set("readdirBatch", Napi::Function::New(env, ReaddirBatchUring));
+    exports.Set("openHandleBeneath", Napi::Function::New(env, OpenHandleBeneathUring));
+    exports.Set("readFileBeneath", Napi::Function::New(env, ReadFileBeneathUring));
+    exports.Set("writeFileBeneath", Napi::Function::New(env, WriteFileBeneathUring));
+    exports.Set("statBeneath", Napi::Function::New(env, StatBeneathUring));
+    exports.Set("truncate", Napi::Function::New(env, TruncateUring));
+    exports.Set("fhTruncate", Napi::Function::New(env, FhTruncateUring));
+    exports.Set("readlink", Napi::Function::New(env, ReadlinkUring));
+    exports.Set("realpath", Napi::Function::New(env, RealpathUring));
+    exports.Set("readlinkBatch", Napi::Function::New(env, ReadlinkBatchUring));
+    exports.Set("realpathBatch", Napi::Function::New(env, RealpathBatchUring));
+    exports.Set("chmod", Napi::Function::New(env, ChmodUring));
+    exports.Set("fhChmod", Napi::Function::New(env, FhChmodUring));
+    exports.Set("chown", Napi::Function::New(env, ChownUring));
+    exports.Set("fhChown", Napi::Function::New(env, FhChownUring));
+    exports.Set("lchown", Napi::Function::New(env, LchownUring));
+    exports.Set("utimes", Napi::Function::New(env, UtimesUring));
+    exports.Set("fhUtimes", Napi::Function::New(env, FhUtimesUring));
+    exports.Set("lutimes", Napi::Function::New(env, LutimesUring));
+    exports.Set("mkdtemp", Napi::Function::New(env, MkdtempUring));
+    exports.Set("rm", Napi::Function::New(env, RmUring));
+    exports.Set("mkdirRecursive", Napi::Function::New(env, MkdirRecursiveUring));
 
     return exports;
 }

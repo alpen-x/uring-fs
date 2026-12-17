@@ -54,6 +54,7 @@ static inline Napi::Value DispatchHandleRequest(IORequest* req) {
     }
     ctx->active_requests++;
     ctx->stats.total_requests++;
+    ctx->last_cancel_token = req->cancel_token;
     RefEventLoopIfNeeded(ctx);
     ScheduleStage(req);
     return promise;
@@ -160,6 +161,9 @@ Napi::Value FhReadAtUring(const Napi::CallbackInfo& info) {
             OP_FH_READ_AT, STAGE_READ, &req)) {
         return env.Null();
     }
+    if (req->saved_errno != 0) {
+        return DispatchHandleRequest(req);
+    }
 
     int64_t offset = info[2].As<Napi::Number>().Int64Value();
     int64_t length = info[3].As<Napi::Number>().Int64Value();
@@ -206,6 +210,9 @@ Napi::Value FhReadvUring(const Napi::CallbackInfo& info) {
             OP_FH_READV, STAGE_READV, &req)) {
         return env.Null();
     }
+    if (req->saved_errno != 0) {
+        return DispatchHandleRequest(req);
+    }
     Napi::Array bufs = info[2].As<Napi::Array>();
     if (bufs.Length() == 0) {
         delete req;
@@ -233,6 +240,9 @@ Napi::Value FhWritevUring(const Napi::CallbackInfo& info) {
             info, 3, "Expected arguments: (fd: number, directSlot: number, buffers: Buffer[], position?: number, openFlags?: number)",
             OP_FH_WRITEV, STAGE_WRITEV, &req)) {
         return env.Null();
+    }
+    if (req->saved_errno != 0) {
+        return DispatchHandleRequest(req);
     }
     Napi::Array bufs = info[2].As<Napi::Array>();
     if (bufs.Length() == 0) {
@@ -343,7 +353,7 @@ Napi::Value FhCloseUring(const Napi::CallbackInfo& info) {
     } else {
         req->stage = STAGE_CLOSE;
     }
-    req->owns_descriptor = true;
+    req->owns_descriptor = (req->saved_errno == 0);
     return DispatchHandleRequest(req);
 }
 

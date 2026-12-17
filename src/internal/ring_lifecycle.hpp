@@ -22,11 +22,8 @@ static void FlushSubmissions(RingContext* ctx) {
         return;
     }
     int ret = -EINTR;
-    for (int attempt = 0; attempt < 8; ++attempt) {
-        ret = io_uring_submit(&ctx->ring);
-        if (ret != -EINTR) {
-            break;
-        }
+    while ((ret = io_uring_submit(&ctx->ring)) == -EINTR) {
+        if (ctx->shutting_down) break;
     }
     if (ret >= 0) {
         ctx->stats.total_submit_syscalls++;
@@ -35,7 +32,7 @@ static void FlushSubmissions(RingContext* ctx) {
         } else {
             ctx->unsubmitted_sqes = 0;
         }
-    } else if (ret != -EBUSY) {
+    } else if (ret != -EBUSY && ret != -EAGAIN && ret != -EINTR) {
         ctx->unsubmitted_sqes = 0;
         DisarmPrepareHookIfNeeded(ctx);
     }
@@ -58,6 +55,7 @@ static void EnqueueAsyncClose(RingContext* ctx, int fd) {
         ctx->unsubmitted_sqes++;
         ctx->in_flight_sqes++;
         ctx->stats.total_sqes_prepared++;
+        ArmPrepareHookIfNeeded(ctx);
     } else {
         close(fd);
     }
@@ -88,6 +86,7 @@ static void EnqueueAsyncCloseDirect(RingContext* ctx, int slot) {
         ctx->unsubmitted_sqes++;
         ctx->in_flight_sqes++;
         ctx->stats.total_sqes_prepared++;
+        ArmPrepareHookIfNeeded(ctx);
     } else {
         int empty_fd = -1;
         io_uring_register_files_update(&ctx->ring, static_cast<unsigned>(slot), &empty_fd, 1);
@@ -169,16 +168,7 @@ static bool ReinitIdleRing(RingContext* ctx, bool is_credential_reset = false) {
         ctx->ring_restrictions_supported = false;
         ctx->restricted_opcodes_count = 0;
         ctx->direct_slots.Reset();
-        if (ctx->shard_pool) {
-            ctx->shard_pool->StopThreads();
-            uv_async_t* ah = ctx->shard_pool->TakeAsyncHandle();
-            if (ah != nullptr) {
-                ah->data = ctx;
-                ctx->pending_uv_closes++;
-                uv_close(reinterpret_cast<uv_handle_t*>(ah), RingContext::OnUvHandleClosed);
-            }
-            ctx->shard_pool.reset();
-        }
+        ctx->TeardownShardPool();
         if (is_credential_reset) {
             ctx->unsupported_reason = std::string("Failed to reinitialize io_uring after UID/GID change: ") + uv_strerror(ret);
         }
@@ -192,17 +182,8 @@ static bool ReinitIdleRing(RingContext* ctx, bool is_credential_reset = false) {
     }
 
     InitPollHandle(ctx);
-    if (ctx->shard_pool) {
-        if (!ctx->shard_pool->ReinitRings(ctx->restrictions_enabled_config, ctx->ring_restrictions_supported)) {
-            ctx->shard_pool->StopThreads();
-            uv_async_t* ah = ctx->shard_pool->TakeAsyncHandle();
-            if (ah != nullptr) {
-                ah->data = ctx;
-                ctx->pending_uv_closes++;
-                uv_close(reinterpret_cast<uv_handle_t*>(ah), RingContext::OnUvHandleClosed);
-            }
-            ctx->shard_pool.reset();
-        }
+    if (ctx->shard_pool && !ctx->shard_pool->ReinitRings(ctx->restrictions_enabled_config, ctx->ring_restrictions_supported)) {
+        ctx->TeardownShardPool();
     }
     return true;
 }

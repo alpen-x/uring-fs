@@ -7,6 +7,7 @@
 
 const { detectLibc } = require('./lib/libc');
 const { UringStats } = require('./lib/stats');
+const { UringDirent } = require('./lib/dirent');
 const {
   FALLOC_FL_KEEP_SIZE,
   FALLOC_FL_PUNCH_HOLE,
@@ -20,6 +21,12 @@ const {
   POSIX_FADV_WILLNEED,
   POSIX_FADV_DONTNEED,
   POSIX_FADV_NOREUSE,
+  RESOLVE_NO_XDEV,
+  RESOLVE_NO_MAGICLINKS,
+  RESOLVE_NO_SYMLINKS,
+  RESOLVE_BENEATH,
+  RESOLVE_IN_ROOT,
+  RESOLVE_CACHED,
   constants,
   F_OK,
   R_OK,
@@ -41,7 +48,6 @@ const {
 const { UringFileHandle } = require('./lib/file_handle');
 const {
   readFile,
-  readFiles,
   readAt,
   readBatchAt,
   readv,
@@ -49,13 +55,23 @@ const {
 } = require('./lib/ops_read');
 const {
   writeFile,
-  writeFiles,
   appendFile,
   copyFile,
   writev,
   fallocate,
   fadvise,
 } = require('./lib/ops_write');
+const {
+  readFiles,
+  writeFiles,
+} = require('./lib/ops_batch');
+const {
+  openBeneath,
+  readFileBeneath,
+  writeFileBeneath,
+  statBeneath,
+  lstatBeneath,
+} = require('./lib/ops_beneath');
 const {
   stat,
   lstat,
@@ -70,6 +86,23 @@ const {
   fsync,
   fdatasync,
 } = require('./lib/ops_meta');
+const {
+  statFiles,
+  lstatFiles,
+  readdir,
+} = require('./lib/ops_dir');
+const {
+  truncate,
+  readlink,
+  realpath,
+  chmod,
+  chown,
+  lchown,
+  utimes,
+  lutimes,
+  mkdtemp,
+  rm,
+} = require('./lib/ops_posix');
 
 module.exports = {
   open,
@@ -81,6 +114,11 @@ module.exports = {
   fadvise,
   readFiles,
   writeFiles,
+  openBeneath,
+  readFileBeneath,
+  writeFileBeneath,
+  statBeneath,
+  lstatBeneath,
   FALLOC_FL_KEEP_SIZE,
   FALLOC_FL_PUNCH_HOLE,
   FALLOC_FL_COLLAPSE_RANGE,
@@ -93,6 +131,12 @@ module.exports = {
   POSIX_FADV_WILLNEED,
   POSIX_FADV_DONTNEED,
   POSIX_FADV_NOREUSE,
+  RESOLVE_NO_XDEV,
+  RESOLVE_NO_MAGICLINKS,
+  RESOLVE_NO_SYMLINKS,
+  RESOLVE_BENEATH,
+  RESOLVE_IN_ROOT,
+  RESOLVE_CACHED,
   readFile,
   readAt,
   writeFile,
@@ -100,6 +144,9 @@ module.exports = {
   copyFile,
   stat,
   lstat,
+  statFiles,
+  lstatFiles,
+  readdir,
   access,
   exists,
   unlink,
@@ -110,6 +157,16 @@ module.exports = {
   link,
   fsync,
   fdatasync,
+  truncate,
+  readlink,
+  realpath,
+  chmod,
+  chown,
+  lchown,
+  utimes,
+  lutimes,
+  mkdtemp,
+  rm,
   isUringSupported,
   getActiveBackend,
   getUnsupportedReason,
@@ -120,6 +177,7 @@ module.exports = {
   setOptimisticReadSize,
   closeFallbackWorkers,
   UringStats,
+  UringDirent,
   constants,
   detectLibc,
   F_OK,

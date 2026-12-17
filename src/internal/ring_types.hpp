@@ -1,6 +1,8 @@
 #ifndef URING_FS_INTERNAL_RING_TYPES_HPP
 #define URING_FS_INTERNAL_RING_TYPES_HPP
 
+#include <poll.h>
+#include <algorithm>
 #include "uring_compat.hpp"
 
 struct RingContext;
@@ -51,6 +53,7 @@ enum OperationType {
 };
 
 enum RequestStage {
+    STAGE_OPEN_DIRFD,
     STAGE_OPEN,
     STAGE_OPEN_DIRECT,
     STAGE_STATX,
@@ -91,8 +94,14 @@ struct IORequest {
 
     std::string path;
     std::string dest_path;
+    std::string dir_path;
     int fd;
     int dest_fd;
+    int dir_fd = AT_FDCWD;
+    bool owns_dir_fd = false;
+    bool use_openat2 = false;
+    uint64_t resolve_flags = 0;
+    struct open_how open_how_buf = {};
     int pipefd[2];
     int open_flags;
     int copy_flags;
@@ -109,7 +118,10 @@ struct IORequest {
     bool needs_retry;
     bool skip_linked;
     bool close_canceled = false;
+    bool writev_completed = false;
     bool continue_short_read = false;
+    uint64_t cancel_token = 0;
+    bool cancel_requested = false;
 
     bool owns_descriptor;
     bool buffer_is_external;
@@ -163,7 +175,94 @@ struct RingStats {
     uint64_t overflow_queued = 0;
     uint64_t credential_resets = 0;
     uint64_t cq_overflows = 0;
+    uint64_t cancel_requests = 0;
     uint32_t queue_depth = 0;
 };
+
+// Teardown guard: io_uring_queue_exit() tears the kernel context down asynchronously, so io-wq workers
+// may still DMA into user buffers after close(). Submits every pending SQE plus an ASYNC_CANCEL(ANY|ALL),
+// then reaps CQEs until all `in_flight` completions arrived or `timeout_ms` elapsed.
+// Returns true only when the ring is fully quiescent and request buffers are safe to free.
+template <typename OnCqeFn>
+inline bool DrainRingForShutdown(struct io_uring* r, uint32_t in_flight, int timeout_ms, OnCqeFn&& on_cqe) {
+    if (!r || in_flight == 0) return true;
+    static constexpr __u64 SHUTDOWN_CANCEL_TAG = ~0ULL - 1ULL;
+    struct io_uring_sqe* sqe = io_uring_get_sqe(r);
+    if (!sqe) {
+        (void)io_uring_submit(r);
+        sqe = io_uring_get_sqe(r);
+    }
+    uint32_t expected = in_flight;
+    if (sqe) {
+        unsigned cancel_flags = IORING_ASYNC_CANCEL_ANY;
+#ifdef IORING_ASYNC_CANCEL_ALL
+        cancel_flags |= IORING_ASYNC_CANCEL_ALL;
+#endif
+        io_uring_prep_cancel64(sqe, 0, static_cast<int>(cancel_flags));
+        io_uring_sqe_set_data64(sqe, SHUTDOWN_CANCEL_TAG);
+        expected++;
+    }
+    while (io_uring_sq_ready(r) > 0) {
+        int sret;
+        do {
+            sret = io_uring_submit(r);
+        } while (sret == -EINTR);
+        if (sret <= 0) return false;
+    }
+
+    const bool has_ext_arg = (r->features & IORING_FEAT_EXT_ARG) != 0;
+    struct timespec now{};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    const int64_t deadline_ns = static_cast<int64_t>(now.tv_sec) * 1000000000LL + now.tv_nsec +
+        static_cast<int64_t>(timeout_ms) * 1000000LL;
+    while (expected > 0) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        int64_t left_ns = deadline_ns - (static_cast<int64_t>(now.tv_sec) * 1000000000LL + now.tv_nsec);
+        if (left_ns <= 0) return false;
+        struct io_uring_cqe* cqe = nullptr;
+        if (has_ext_arg) {
+            struct __kernel_timespec ts{};
+            ts.tv_sec = left_ns / 1000000000LL;
+            ts.tv_nsec = left_ns % 1000000000LL;
+            int wret = io_uring_wait_cqe_timeout(r, &cqe, &ts);
+            if (wret == -EINTR) continue;
+            if (wret < 0 || cqe == nullptr) return false;
+        } else {
+            int wret = io_uring_peek_cqe(r, &cqe);
+            if (wret == -EAGAIN) {
+                struct pollfd pfd{ r->ring_fd, POLLIN, 0 };
+                int poll_ms = static_cast<int>(std::min<int64_t>(std::max<int64_t>(1, (left_ns + 999999LL) / 1000000LL), 1000));
+                int pret;
+                do {
+                    pret = ::poll(&pfd, 1, poll_ms);
+                } while (pret < 0 && errno == EINTR);
+                if (pret < 0) return false;
+                if (pret == 0) continue;
+                wret = io_uring_peek_cqe(r, &cqe);
+                if (wret == -EAGAIN) continue;
+            }
+            if (wret < 0 || cqe == nullptr) return false;
+        }
+        unsigned head = 0;
+        unsigned total_seen = 0;
+        unsigned real_seen = 0;
+        io_uring_for_each_cqe(r, head, cqe) {
+            total_seen++;
+            if (cqe->user_data != LIBURING_UDATA_TIMEOUT) {
+                real_seen++;
+                if (cqe->user_data != SHUTDOWN_CANCEL_TAG) {
+                    on_cqe(static_cast<uint64_t>(cqe->user_data), static_cast<int32_t>(cqe->res));
+                }
+            }
+        }
+        io_uring_cq_advance(r, total_seen);
+        expected = (real_seen >= expected) ? 0U : (expected - real_seen);
+    }
+    return true;
+}
+
+inline bool DrainRingForShutdown(struct io_uring* r, uint32_t in_flight, int timeout_ms) {
+    return DrainRingForShutdown(r, in_flight, timeout_ms, [](uint64_t, int32_t) {});
+}
 
 #endif // URING_FS_INTERNAL_RING_TYPES_HPP
