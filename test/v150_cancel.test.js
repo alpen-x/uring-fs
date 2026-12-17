@@ -135,19 +135,23 @@ describe('uring-fs v1.5.0-D - True Kernel Cancellation (IORING_OP_ASYNC_CANCEL)'
   });
 
   test('5. worker.terminate() with in-flight io_uring I/O drains the ring before freeing buffers (Round-5 P1-1)', async () => {
+    const smallFile = path.join(tmpDir, 'small-4kb.bin');
+    await uringFs.writeFile(smallFile, Buffer.alloc(4096, 0x33));
     const { Worker } = require('node:worker_threads');
     const indexPath = path.join(__dirname, '..', 'index.js');
     const src = `
       const { parentPort, workerData } = require('node:worker_threads');
       const uringFs = require(workerData.indexPath);
       for (let i = 0; i < 64; i++) {
+        // Optimistic 4 KB reads trigger EnqueueAsyncCloseDirect (odd-bit tagged_slot CQEs).
+        uringFs.readFile(workerData.smallFile).catch(() => {});
         uringFs.readFile(workerData.bigFile).catch(() => {});
         uringFs.writeFile(workerData.outBase + i, Buffer.alloc(256 * 1024, i)).catch(() => {});
       }
       parentPort.postMessage('started');
     `;
     for (let round = 0; round < 4; round++) {
-      const w = new Worker(src, { eval: true, workerData: { indexPath, bigFile, outBase: path.join(tmpDir, `term-${round}-`) } });
+      const w = new Worker(src, { eval: true, workerData: { indexPath, smallFile, bigFile, outBase: path.join(tmpDir, `term-${round}-`) } });
       await new Promise((resolve, reject) => {
         w.once('message', resolve);
         w.once('error', reject);

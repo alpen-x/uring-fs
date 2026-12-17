@@ -132,7 +132,7 @@ struct RingContext {
         bool ring_quiescent = true;
         if (ring_supported) {
             ring_quiescent = DrainRingForShutdown(&ring, in_flight_sqes, SHUTDOWN_DRAIN_TIMEOUT_MS, [](uint64_t user_data, int32_t res) {
-                if (user_data == 0) return;
+                if (user_data == 0 || (user_data & 1ULL) != 0ULL) return;
                 IORequest* req = reinterpret_cast<IORequest*>(static_cast<uintptr_t>(user_data));
                 if (req->is_linked_chain) return;
                 if (req->stage == STAGE_CLOSE && res != -ECANCELED) {

@@ -60,7 +60,7 @@ export interface UringReadvOptions extends UringCommonOptions {}
 export interface UringWritevOptions extends UringCommonOptions {
   flag?: string | number;
   flags?: string | number;
-  mode?: number;
+  mode?: number | string;
   flush?: boolean;
 }
 
@@ -71,7 +71,7 @@ export interface UringFadviseOptions extends UringCommonOptions {}
 export interface UringOpenOptions extends UringCommonOptions {
   flag?: string | number;
   flags?: string | number;
-  mode?: number;
+  mode?: number | string;
 }
 
 export interface ReadvResult<T extends NodeJS.ArrayBufferView[] = NodeJS.ArrayBufferView[]> {
@@ -241,7 +241,7 @@ export interface UringRmdirOptions extends UringCommonOptions {
 
 export interface UringWriteOptions extends UringCommonOptions {
   encoding?: BufferEncoding | null;
-  mode?: number;
+  mode?: number | string;
   flag?: string | number;
   /**
    * When `true`, flushes all data to the underlying storage device via `io_uring_prep_fsync` before closing.
@@ -257,7 +257,7 @@ export interface UringWriteOptions extends UringCommonOptions {
 
 export interface UringMkdirOptions extends UringCommonOptions {
   recursive?: boolean;
-  mode?: number;
+  mode?: number | string;
 }
 
 export interface UringCopyOptions extends UringCommonOptions {
@@ -509,7 +509,7 @@ export class UringDirent<NameT extends string | Buffer = string> {
   readonly name: NameT;
   readonly parentPath: string;
   readonly path: string;
-  readonly stats?: UringStats | null;
+  readonly stats?: UringStats | UringBigIntStats | null;
 
   isFile(): boolean;
   isDirectory(): boolean;
@@ -784,7 +784,7 @@ export function fadvise(
 export function open(
   path: PathLike,
   flags?: string | number | UringOpenOptions,
-  mode?: number | UringOpenOptions,
+  mode?: number | string | UringOpenOptions,
   options?: UringOpenOptions
 ): Promise<UringFileHandle>;
 
@@ -796,10 +796,20 @@ export function openBeneath(
   rootDirOrFh: PathLike | UringFileHandle,
   relPath: string,
   flags?: string | number | (UringOpenOptions & { resolve?: number }),
-  mode?: number | (UringOpenOptions & { resolve?: number }),
+  mode?: number | string | (UringOpenOptions & { resolve?: number }),
   options?: UringOpenOptions & { resolve?: number }
 ): Promise<UringFileHandle>;
 
+export function readFileBeneath(
+  rootDirOrFh: PathLike | UringFileHandle,
+  relPath: string,
+  options?: ({ encoding?: null | undefined } & UringReadOptions & { resolve?: number }) | null
+): Promise<Buffer>;
+export function readFileBeneath(
+  rootDirOrFh: PathLike | UringFileHandle,
+  relPath: string,
+  options: BufferEncoding | ({ encoding: BufferEncoding } & UringReadOptions & { resolve?: number })
+): Promise<string>;
 export function readFileBeneath(
   rootDirOrFh: PathLike | UringFileHandle,
   relPath: string,
