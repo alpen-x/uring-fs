@@ -1,32 +1,34 @@
 #ifndef URING_FS_INTERNAL_SHARD_STAT_OPS_HPP
 #define URING_FS_INTERNAL_SHARD_STAT_OPS_HPP
 
-#include "shard_ops.hpp"
+#include "shard_read_ops.hpp"
+#include "shard_write_ops.hpp"
 
 static inline void FinishStatxFallback(
     const ShardedBatchJob* job,
     const BatchFileItem& item,
     double* dst
 ) {
+    const auto& sp = job->statx_payload();
     if (job->use_openat2) {
-        int oflags = O_PATH | (job->is_lstat ? O_NOFOLLOW : 0);
+        int oflags = O_PATH | (sp.is_lstat ? O_NOFOLLOW : 0);
         ScopedFd fd(OpenShardFallbackFd(job, item.path.c_str(), oflags, 0));
         if (fd.fd < 0) {
-            PackStatErrorToDoubles(errno, BATCH_SYS_OPENAT2, dst);
+            PackStatErrorToDoubles(errno, BatchSyscallId::Openat2, dst);
             return;
         }
         struct stat st{};
         if (fstat(fd.fd, &st) < 0) {
-            PackStatErrorToDoubles(errno, BATCH_SYS_FSTAT, dst);
+            PackStatErrorToDoubles(errno, BatchSyscallId::Fstat, dst);
             return;
         }
         PackPosixStatToDoubles(st, dst);
         return;
     }
     struct stat st{};
-    int at_flags = job->is_lstat ? AT_SYMLINK_NOFOLLOW : 0;
+    int at_flags = sp.is_lstat ? AT_SYMLINK_NOFOLLOW : 0;
     if (fstatat(AT_FDCWD, item.path.c_str(), &st, at_flags) < 0) {
-        PackStatErrorToDoubles(errno, job->is_lstat ? BATCH_SYS_LSTAT : BATCH_SYS_STAT, dst);
+        PackStatErrorToDoubles(errno, sp.is_lstat ? BatchSyscallId::Lstat : BatchSyscallId::Stat, dst);
         return;
     }
     PackPosixStatToDoubles(st, dst);
@@ -38,11 +40,12 @@ static inline void RunShardStatxOpenat2(
     ShardedBatchJob* job,
     const std::atomic<bool>& stop_flag
 ) {
+    auto& sp = job->statx_payload();
     size_t total = my_indices.size();
     uint64_t sqes = 0;
     uint64_t submits = 0;
     uint64_t cqes = 0;
-    int open_flags = O_PATH | (job->is_lstat ? O_NOFOLLOW : 0);
+    int open_flags = O_PATH | (sp.is_lstat ? O_NOFOLLOW : 0);
     unsigned mask = STATX_BASIC_STATS | STATX_BTIME;
 
     for (size_t base = 0; base < total; base += SHARD_MAX_CHAINS) {
@@ -65,7 +68,7 @@ static inline void RunShardStatxOpenat2(
             }
             if (!sqe) {
                 open_failed_sync[k] = true;
-                FinishStatxFallback(job, item, &job->stat_packed[my_indices[base + k] * STAT_PACKED_STRIDE]);
+                FinishStatxFallback(job, item, &sp.stat_packed[my_indices[base + k] * STAT_PACKED_STRIDE]);
                 continue;
             }
             PopulateOpenHow(&slot_how[k], open_flags, 0, job->resolve_flags, false);
@@ -92,13 +95,13 @@ static inline void RunShardStatxOpenat2(
                         close(opened_fds[k]);
                         opened_fds[k] = -1;
                     }
-                    double* dst = &job->stat_packed[my_indices[base + k] * STAT_PACKED_STRIDE];
+                    double* dst = &sp.stat_packed[my_indices[base + k] * STAT_PACKED_STRIDE];
                     if (!open_failed_sync[k] && dst[0] == 0.0) {
-                        PackStatErrorToDoubles(fatal_err, BATCH_SYS_OPENAT2, dst);
+                        PackStatErrorToDoubles(fatal_err, BatchSyscallId::Openat2, dst);
                     }
                 }
                 for (size_t rem_pos = base + wave; rem_pos < total; ++rem_pos) {
-                    PackStatErrorToDoubles(fatal_err, BATCH_SYS_OPENAT2, &job->stat_packed[my_indices[rem_pos] * STAT_PACKED_STRIDE]);
+                    PackStatErrorToDoubles(fatal_err, BatchSyscallId::Openat2, &sp.stat_packed[my_indices[rem_pos] * STAT_PACKED_STRIDE]);
                 }
                 job->AddRingMetrics(sqes, submits, cqes);
                 return;
@@ -117,10 +120,10 @@ static inline void RunShardStatxOpenat2(
                 if (res >= 0) {
                     opened_fds[k] = res;
                 } else if (IsRetryableRingErrno(-res)) {
-                    FinishStatxFallback(job, job->items[my_indices[base + k]], &job->stat_packed[my_indices[base + k] * STAT_PACKED_STRIDE]);
+                    FinishStatxFallback(job, job->items[my_indices[base + k]], &sp.stat_packed[my_indices[base + k] * STAT_PACKED_STRIDE]);
                     open_failed_sync[k] = true;
                 } else {
-                    PackStatErrorToDoubles(-res, BATCH_SYS_OPENAT2, &job->stat_packed[my_indices[base + k] * STAT_PACKED_STRIDE]);
+                    PackStatErrorToDoubles(-res, BatchSyscallId::Openat2, &sp.stat_packed[my_indices[base + k] * STAT_PACKED_STRIDE]);
                 }
             }
             if (count > 0) io_uring_cq_advance(&w.ring, count);
@@ -137,7 +140,7 @@ static inline void RunShardStatxOpenat2(
             if (io_uring_sq_space_left(&w.ring) < 2) {
                 close(opened_fds[k]);
                 opened_fds[k] = -1;
-                FinishStatxFallback(job, job->items[my_indices[base + k]], &job->stat_packed[my_indices[base + k] * STAT_PACKED_STRIDE]);
+                FinishStatxFallback(job, job->items[my_indices[base + k]], &sp.stat_packed[my_indices[base + k] * STAT_PACKED_STRIDE]);
                 continue;
             }
             struct io_uring_sqe* s1 = io_uring_get_sqe(&w.ring);
@@ -172,13 +175,13 @@ static inline void RunShardStatxOpenat2(
                         close(opened_fds[k]);
                         opened_fds[k] = -1;
                     }
-                    double* dst = &job->stat_packed[my_indices[base + k] * STAT_PACKED_STRIDE];
+                    double* dst = &sp.stat_packed[my_indices[base + k] * STAT_PACKED_STRIDE];
                     if (stat_pending[k]) {
-                        PackStatErrorToDoubles(fatal_err, BATCH_SYS_FSTAT, dst);
+                        PackStatErrorToDoubles(fatal_err, BatchSyscallId::Fstat, dst);
                     }
                 }
                 for (size_t rem_pos = base + wave; rem_pos < total; ++rem_pos) {
-                    PackStatErrorToDoubles(fatal_err, BATCH_SYS_OPENAT2, &job->stat_packed[my_indices[rem_pos] * STAT_PACKED_STRIDE]);
+                    PackStatErrorToDoubles(fatal_err, BatchSyscallId::Openat2, &sp.stat_packed[my_indices[rem_pos] * STAT_PACKED_STRIDE]);
                 }
                 job->AddRingMetrics(sqes, submits, cqes);
                 return;
@@ -196,13 +199,13 @@ static inline void RunShardStatxOpenat2(
                 if (URING_UNLIKELY(k >= wave)) continue;
                 if ((tag & 1ULL) == 0ULL) {
                     stat_pending[k] = false;
-                    double* dst = &job->stat_packed[my_indices[base + k] * STAT_PACKED_STRIDE];
+                    double* dst = &sp.stat_packed[my_indices[base + k] * STAT_PACKED_STRIDE];
                     if (cqe->res == 0) {
                         PackStatxToDoubles(slot_stx[k], dst);
                     } else if (IsRetryableRingErrno(-cqe->res)) {
                         FinishStatxFallback(job, job->items[my_indices[base + k]], dst);
                     } else {
-                        PackStatErrorToDoubles(-cqe->res, job->is_lstat ? BATCH_SYS_LSTAT : BATCH_SYS_STAT, dst);
+                        PackStatErrorToDoubles(-cqe->res, sp.is_lstat ? BatchSyscallId::Lstat : BatchSyscallId::Stat, dst);
                     }
                 } else {
                     opened_fds[k] = -1;
@@ -225,18 +228,13 @@ static inline void RunShardStatx(
     ShardedBatchJob* job,
     const std::atomic<bool>& stop_flag
 ) {
-    std::vector<size_t> my_indices;
-    my_indices.reserve(job->items.size() / SHARD_COUNT + 4);
-    for (size_t i = 0; i < job->items.size(); ++i) {
-        if (job->items[i].target_shard == shard_id) {
-            my_indices.push_back(i);
-        }
-    }
+    std::vector<size_t> my_indices = job->CollectShardIndices(shard_id);
     if (my_indices.empty()) return;
 
+    auto& sp = job->statx_payload();
     if (!w.ring_ok) {
         for (size_t idx : my_indices) {
-            FinishStatxFallback(job, job->items[idx], &job->stat_packed[idx * STAT_PACKED_STRIDE]);
+            FinishStatxFallback(job, job->items[idx], &sp.stat_packed[idx * STAT_PACKED_STRIDE]);
         }
         return;
     }
@@ -245,7 +243,7 @@ static inline void RunShardStatx(
     if (job->use_openat2) {
         static constexpr uint64_t kFastPathAllowedFlags =
             RESOLVE_BENEATH | RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
-        bool can_direct_lstat = job->is_lstat && ((job->resolve_flags & ~kFastPathAllowedFlags) == 0ULL);
+        bool can_direct_lstat = sp.is_lstat && ((job->resolve_flags & ~kFastPathAllowedFlags) == 0ULL);
         if (can_direct_lstat) {
             for (size_t idx : my_indices) {
                 if (!IsSimpleDirectChild(job->items[idx].path)) {
@@ -263,9 +261,9 @@ static inline void RunShardStatx(
     }
 
     struct statx slot_stx[SHARD_MAX_CHAINS]{};
-    int flags = AT_STATX_SYNC_AS_STAT | (job->is_lstat ? AT_SYMLINK_NOFOLLOW : 0);
+    int flags = AT_STATX_SYNC_AS_STAT | (sp.is_lstat ? AT_SYMLINK_NOFOLLOW : 0);
     unsigned mask = STATX_BASIC_STATS | STATX_BTIME;
-    BatchSyscallId sys_id = job->is_lstat ? BATCH_SYS_LSTAT : BATCH_SYS_STAT;
+    BatchSyscallId sys_id = sp.is_lstat ? BatchSyscallId::Lstat : BatchSyscallId::Stat;
 
     uint64_t sqes = 0;
     uint64_t submits = 0;
@@ -284,7 +282,7 @@ static inline void RunShardStatx(
         },
         [&](uint32_t slot, size_t pos, int res) {
             size_t item_idx = my_indices[pos];
-            double* dst = &job->stat_packed[item_idx * STAT_PACKED_STRIDE];
+            double* dst = &sp.stat_packed[item_idx * STAT_PACKED_STRIDE];
             if (res == 0) {
                 PackStatxToDoubles(slot_stx[slot], dst);
             } else if (IsRetryableRingErrno(-res)) {
@@ -295,7 +293,7 @@ static inline void RunShardStatx(
         },
         [&](size_t pos, int fatal_err) {
             size_t rem_idx = my_indices[pos];
-            PackStatErrorToDoubles(fatal_err, sys_id, &job->stat_packed[rem_idx * STAT_PACKED_STRIDE]);
+            PackStatErrorToDoubles(fatal_err, sys_id, &sp.stat_packed[rem_idx * STAT_PACKED_STRIDE]);
         }
     );
 

@@ -5,6 +5,39 @@ All notable changes to `uring-fs` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-17
+
+### Added
+- **Zero-Copy Registered Fixed Buffers (`IORING_REGISTER_BUFFERS` + `IORING_OP_READ_FIXED`):**
+  - Added `readView(path, options?)` and `UringFileHandle.prototype.readViewAt(offset, length?, options?)` returning a `UringBufferLease` backed by a pre-registered `64 KB`-per-slot kernel fixed buffer pool (`src/internal/fixed_buffers.hpp`, `lib/ops_zerocopy.js`).
+  - `UringBufferLease` exposes `view` (`Uint8Array`), `buffer` (`Buffer`), `bytesRead`, `byteLength`, `zeroCopy`, `released`, `release()`, and `[Symbol.dispose]()` (`using lease = await readView(...)`) with `FinalizationRegistry` leak protection, idempotent `release()`, post-release empty-view isolation, and seamless 1-copy fallback when the fixed buffer pool is saturated (`> 64` concurrent leases).
+  - Added `configure({ fixedBuffers, fixedBufferSlots, fixedReadMaxBytes })` (`'lazy'` | `'eager'` | `'disabled'` | `boolean`, `4..64` slots, `0..65536` opportunistic `READ_FIXED` threshold) with deferred `pending_unregister` when disabling while leases are held.
+  - Added fixed-buffer telemetry (`fixedBuffersMode`, `fixedBuffersRegistered`, `fixedBufferSlots`, `fixedBuffersInUse`, `fixedReadMaxBytes`) to `getRingStatus()` and `getRingStats()`.
+- **Shared Kernel Worker Pool (`IORING_SETUP_ATTACH_WQ`):**
+  - Attached the 4 `ShardedRingPool` shard rings to the main ring's kernel worker pool (`IORING_SETUP_ATTACH_WQ`) with automatic fallback when unsupported, plus `shardPoolAttachedWq` telemetry in `getRingStatus()` and `getRingStats()`.
+- **Runtime-Probed `IORING_OP_FTRUNCATE`:**
+  - Probed `IORING_OP_FTRUNCATE` at ring initialization (`ftruncateSupported` telemetry) to execute `UringFileHandle.prototype.truncate()` directly on `io_uring` (with automatic `ftruncate` fallback when unsupported or under `forceFtruncateOpcode` fault injection).
+
+### Changed, Optimized & Hardened (Stage 1 & Stage 2)
+- **C++17 Core Refactoring (`batch_payloads.hpp`, `ring_tables.hpp`, `sqe_prep.hpp`, `uring_compat.hpp`, `napi_error_stat.hpp`, `napi_parse.hpp`):**
+  - Replaced manual `ShardedBatchJob` union/destructor management with type-safe `std::variant` payloads (`src/internal/batch_payloads.hpp`) and scoped `enum class` domain types (`BatchJobKind`, `PosixOffloadOp`, `BatchSyscallId`).
+  - Replaced `std::unordered_map` in `CancelTracker` with O(1) flat open-addressing `FlatCancelMap` (`src/internal/ring_tables.hpp`) for high-churn `AbortSignal` workloads.
+  - Unified opcode allowlists (`ALLOWED_URING_FS_OPCODES_ALL`) and progressive ring initialization helpers (`InitRingRestrictedOrPlain`) across main and shard rings.
+  - **Round 10 SRP, DRY, Guard Clauses & Security Hardening:** Extracted `src/internal/napi_error_stat.hpp` (using thread-safe `uv_strerror_r`) and `src/internal/napi_parse.hpp` (backed by C++23 `Expected<T, E>` in `compat_std.hpp`), enforced CWE-158 null-byte rejection at all C++ N-API path entrypoints (`R10-P1-2`), fixed `ReadAtUring` credential-reset ordering before opportunistic fixed-buffer acquisition (`R10-P1-1`), and converted `src/addon.cc` exports to `static` linkage with table-driven `kMethodExports[]` / `kConstantExports[]` registration (keeping all 35 C++ files `<= 542` lines).
+  - **Round 11 Modern C++17–26 Granularity (`<= 350` L) & Builder/Combinator Architecture:**
+    - Split main-ring headers into single-responsibility modules: `src/internal/ring_init_restrictions.hpp`, `src/internal/io_request_lifecycle.hpp`, `src/internal/linked_sqe_chains.hpp`, `src/internal/completions_linked_core.hpp`, `src/internal/completions_linked_read.hpp`, `src/internal/completions_copy.hpp`, and `src/internal/napi_ops_control.hpp` (deleting `completions_linked.hpp`, bringing every C++ file in `src/` and `src/internal/` to `<= 350` lines).
+    - Introduced `IORequestBuilder` (`std::unique_ptr<IORequest>`-backed fluent builder in `src/internal/io_request_builder.hpp`), `ParseSafeInt64Arg`, and higher-order N-API combinators (`SubmitHandleVectoredOp`, `SubmitHandleRangeOp`, `SubmitPosixPathOp`, `SubmitPosixFdOp`) across `napi_ops_path.hpp`, `openat2_ops.hpp`, `napi_ops_handle.hpp`, and `napi_ops_posix.hpp`, eliminating manual `delete req` error paths and validating JS arguments before heap allocation.
+  - **Round 4 JS/TS Architecture, Granularity (`<= 350` L) & Parity Refactoring:**
+    - Decomposed `lib/` into single-responsibility modules (`lib/errors.js`, `lib/options.js`, `lib/native_loader.js`, `lib/backend_config.js`, `lib/microtask_batcher.js`, `lib/file_handle_ops.js`, `lib/beneath_resolver.js`), bringing every `lib/*.js` file to `<= 339` lines while preserving `82/82` CJS/ESM/TS export parity.
+    - Replaced duplicated microtask batchers across `ops_read.js`, `ops_write.js`, and `ops_posix.js` with `createMicrotaskBatcher`, extracted `dispatchViewOp` in `ops_zerocopy.js`, `createStatOp` in `ops_meta.js`, `createPathLookupOp` / `delayWithAbort` in `ops_posix.js`, and O(1) `head++` BFS traversal + `withBeneathDirFd` in `ops_dir.js` / `ops_batch.js`.
+    - Fixed `openBeneath` `{ flags }` and `{ fallback: 'worker' }` handle backend preservation, eager `parseWriteFlags` validation in `writeFile`, `isDetachedView` guards in `writeFileBeneath` and `writev`, `readv` byte-length IPC (avoiding caller buffer cloning in `'worker'` mode), `{ bigint: true }` `stat`/`lstat` precision and `encoding: 'buffer'` `readlink`/`realpath`/`mkdtemp` support in `worker_script.js`, strict `CustomProvider` isolation (`ERR_METHOD_NOT_IMPLEMENTED`), and TypeScript definitions in `index.d.ts` (`writeFileBeneath(): Promise<void>`, `fixedBufferSlots` on `configure()`, `private constructor()` on internal classes).
+- **API & Fallback Parity Fixes (`lib/backend.js`, `lib/ops_beneath.js`, `lib/worker_fallback.js`, `lib/worker_script.js`):**
+  - Added strict `TypeError` (`ERR_INVALID_ARG_TYPE`) and `RangeError` (`ERR_OUT_OF_RANGE`) validation to `configure()` options (`fallback`, `forceFallback`, `workerPoolSize`, `optimisticReadSize`, `restrictions`, `fixedBuffers`, `fixedBufferSlots`, `fixedReadMaxBytes`).
+  - Fixed `writeFileBeneath()` to return `Promise<void>` (`undefined`) consistently across native and fallback paths, and enforced `O_NOFOLLOW` / `ELOOP` parity for `RESOLVE_NO_SYMLINKS` in fallback resolution.
+  - Preserved `TypeError` and `RangeError` prototypes across `'worker'` fallback IPC boundaries and added non-UTF-8 `Buffer` path support in `worker_script.js`.
+- **CI Concurrency Hardening:**
+  - Updated `.github/workflows/ci.yml` for reliable concurrent native/fallback matrix execution.
+
 ## [1.5.0] - 2026-12-16
 
 ### Added

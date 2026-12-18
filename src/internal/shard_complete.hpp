@@ -12,6 +12,12 @@ static inline void RejectShardJobPending(ShardedBatchJob* job) {
     }
 }
 
+[[nodiscard]] static inline bool CheckPendingReject(ShardedBatchJob* job, bool extra_fail = false) {
+    if (!job->env.IsExceptionPending() && !extra_fail) return false;
+    RejectShardJobPending(job);
+    return true;
+}
+
 static inline void ResolveShardWriteJob(ShardedBatchJob* job) {
     size_t n = job->items.size();
     bool any_err = false;
@@ -26,14 +32,11 @@ static inline void ResolveShardWriteJob(ShardedBatchJob* job) {
         return;
     }
     Napi::Int32Array errs = Napi::Int32Array::New(job->env, n * 2);
-    if (job->env.IsExceptionPending() || (n > 0 && errs.Data() == nullptr)) {
-        RejectShardJobPending(job);
-        return;
-    }
+    if (CheckPendingReject(job, n > 0 && errs.Data() == nullptr)) return;
     int32_t* ep = errs.Data();
     for (size_t i = 0; i < n; ++i) {
         ep[i * 2] = -job->items[i].saved_errno;
-        ep[i * 2 + 1] = static_cast<int32_t>(job->items[i].syscall_id);
+        ep[i * 2 + 1] = ToUnderlying(job->items[i].syscall_id);
     }
     job->deferred.Resolve(errs);
 }
@@ -41,10 +44,7 @@ static inline void ResolveShardWriteJob(ShardedBatchJob* job) {
 static inline void ResolveShardReadJob(ShardedBatchJob* job) {
     size_t n = job->items.size();
     Napi::Array slabs_arr = Napi::Array::New(job->env, SHARD_COUNT);
-    if (job->env.IsExceptionPending()) {
-        RejectShardJobPending(job);
-        return;
-    }
+    if (CheckPendingReject(job)) return;
     for (uint32_t s = 0; s < SHARD_COUNT; ++s) {
         if (job->slabs[s].data != nullptr && job->slabs[s].len > 0) {
             char* raw = job->slabs[s].data;
@@ -58,15 +58,9 @@ static inline void ResolveShardReadJob(ShardedBatchJob* job) {
                 }
             }
             Napi::Buffer<char> buf = Napi::Buffer<char>::New(
-                job->env,
-                raw,
-                len,
-                [](Napi::Env, char* p) { std::free(p); }
+                job->env, raw, len, [](Napi::Env, char* p) { std::free(p); }
             );
-            if (job->env.IsExceptionPending()) {
-                RejectShardJobPending(job);
-                return;
-            }
+            if (CheckPendingReject(job)) return;
             job->slabs[s].data = nullptr;
             job->slabs[s].len = 0;
             job->slabs[s].cap = 0;
@@ -77,16 +71,13 @@ static inline void ResolveShardReadJob(ShardedBatchJob* job) {
     }
 
     Napi::Float64Array meta = Napi::Float64Array::New(job->env, n * 3);
-    if (job->env.IsExceptionPending() || (n > 0 && meta.Data() == nullptr)) {
-        RejectShardJobPending(job);
-        return;
-    }
+    if (CheckPendingReject(job, n > 0 && meta.Data() == nullptr)) return;
     double* mp = meta.Data();
     for (size_t i = 0; i < n; ++i) {
         const auto& it = job->items[i];
         if (it.saved_errno != 0) {
             mp[i * 3] = -static_cast<double>(it.saved_errno);
-            mp[i * 3 + 1] = static_cast<double>(it.syscall_id);
+            mp[i * 3 + 1] = static_cast<double>(ToUnderlying(it.syscall_id));
             mp[i * 3 + 2] = 0.0;
         } else {
             mp[i * 3] = static_cast<double>(it.shard_idx);
@@ -95,44 +86,69 @@ static inline void ResolveShardReadJob(ShardedBatchJob* job) {
         }
     }
     Napi::Object out = Napi::Object::New(job->env);
-    if (job->env.IsExceptionPending()) {
-        RejectShardJobPending(job);
-        return;
-    }
+    if (CheckPendingReject(job)) return;
     out.Set("slabs", slabs_arr);
     out.Set("meta", meta);
     job->deferred.Resolve(out);
 }
 
 static inline void ResolveShardStatxJob(ShardedBatchJob* job) {
-    Napi::Float64Array out = Napi::Float64Array::New(job->env, job->stat_packed.size());
-    if (job->env.IsExceptionPending() || (job->stat_packed.size() > 0 && out.Data() == nullptr)) {
-        RejectShardJobPending(job);
-        return;
-    }
-    if (!job->stat_packed.empty()) {
-        std::memcpy(out.Data(), job->stat_packed.data(), job->stat_packed.size() * sizeof(double));
+    const auto& sp = job->statx_payload();
+    Napi::Float64Array out = Napi::Float64Array::New(job->env, sp.stat_packed.size());
+    if (CheckPendingReject(job, sp.stat_packed.size() > 0 && out.Data() == nullptr)) return;
+    if (!sp.stat_packed.empty()) {
+        std::memcpy(out.Data(), sp.stat_packed.data(), sp.stat_packed.size() * sizeof(double));
     }
     job->deferred.Resolve(out);
 }
 
+static inline std::string FormatReaddirEntryPath(
+    const ReaddirRawEntry& ent,
+    bool include_parent
+) {
+    if (include_parent && !ent.parent_rel.empty()) {
+        std::string full;
+        full.reserve(ent.parent_rel.size() + 1 + ent.name.size());
+        full.append(ent.parent_rel);
+        full.push_back('/');
+        full.append(ent.name);
+        return full;
+    }
+    return ent.name;
+}
+
+template <typename GetSvFn>
+static inline std::string PackNulSeparatedStrings(size_t count, GetSvFn&& get_sv) {
+    if (count == 0) return {};
+    size_t total_bytes = count - 1;
+    for (size_t i = 0; i < count; ++i) {
+        total_bytes += get_sv(i).size();
+    }
+    std::string packed;
+    packed.reserve(total_bytes);
+    for (size_t i = 0; i < count; ++i) {
+        auto sv = get_sv(i);
+        packed.append(sv.data(), sv.size());
+        if (i + 1 < count) packed.push_back('\0');
+    }
+    return packed;
+}
+
 static inline void ResolveShardReaddirJob(ShardedBatchJob* job) {
+    const auto& rp = job->readdir_payload();
     if (job->job_errno != 0) {
-        job->deferred.Reject(CreateErrnoError(job->env, job->job_errno, "scandir", job->dir_path));
+        job->deferred.Reject(CreateErrnoError(job->env, job->job_errno, "scandir", rp.dir_path));
         return;
     }
 
-    size_t m = job->dir_entries.size();
-    bool want_dirents = job->readdir_with_types || job->readdir_with_stat;
+    size_t m = rp.entries.size();
+    bool want_dirents = rp.with_types || rp.with_stat;
 
     Napi::Value dtypes_val = job->env.Null();
     Napi::Uint8Array dtypes;
     if (want_dirents) {
         dtypes = Napi::Uint8Array::New(job->env, m);
-        if (job->env.IsExceptionPending() || (m > 0 && dtypes.Data() == nullptr)) {
-            RejectShardJobPending(job);
-            return;
-        }
+        if (CheckPendingReject(job, m > 0 && dtypes.Data() == nullptr)) return;
         dtypes_val = dtypes;
     }
 
@@ -140,180 +156,95 @@ static inline void ResolveShardReaddirJob(ShardedBatchJob* job) {
     Napi::Value names_packed_val = job->env.Null();
     Napi::Value parent_rels_packed_val = job->env.Null();
 
+    const bool include_parent = !want_dirents && rp.recursive;
+    const bool pack_parents = want_dirents && rp.recursive;
     if (m == 0) {
         names_val = Napi::Array::New(job->env, 0);
-        if (job->env.IsExceptionPending()) {
-            RejectShardJobPending(job);
-            return;
-        }
-    } else if (job->readdir_buffer_names) {
+        if (CheckPendingReject(job)) return;
+    } else if (rp.buffer_names) {
         Napi::Array names = Napi::Array::New(job->env, m);
-        if (job->env.IsExceptionPending()) {
-            RejectShardJobPending(job);
-            return;
-        }
-        bool pack_parents = want_dirents && job->readdir_recursive;
-        std::string packed_parents;
-        if (pack_parents) {
-            size_t p_bytes = m - 1;
-            for (const auto& ent : job->dir_entries) {
-                p_bytes += ent.parent_rel.size();
-            }
-            packed_parents.reserve(p_bytes);
-        }
+        if (CheckPendingReject(job)) return;
         uint8_t* dp = want_dirents ? dtypes.Data() : nullptr;
         for (size_t i = 0; i < m; ++i) {
-            const auto& ent = job->dir_entries[i];
-            std::string full_rel;
-            const std::string* name_ptr = &ent.name;
-            if (!want_dirents && job->readdir_recursive && !ent.parent_rel.empty()) {
-                full_rel = ent.parent_rel + "/" + ent.name;
-                name_ptr = &full_rel;
-            }
-            Napi::Buffer<char> buf = Napi::Buffer<char>::Copy(job->env, name_ptr->data(), name_ptr->size());
-            if (job->env.IsExceptionPending()) {
-                RejectShardJobPending(job);
-                return;
-            }
+            const auto& ent = rp.entries[i];
+            std::string formatted = FormatReaddirEntryPath(ent, include_parent);
+            Napi::Buffer<char> buf = Napi::Buffer<char>::Copy(job->env, formatted.data(), formatted.size());
+            if (CheckPendingReject(job)) return;
             names.Set(static_cast<uint32_t>(i), buf);
-            if (job->env.IsExceptionPending()) {
-                RejectShardJobPending(job);
-                return;
-            }
+            if (CheckPendingReject(job)) return;
             if (want_dirents) {
                 dp[i] = ent.d_type;
-                if (pack_parents) {
-                    packed_parents.append(ent.parent_rel);
-                    if (i + 1 < m) packed_parents.push_back('\0');
-                }
             }
         }
         names_val = names;
-        if (pack_parents) {
-            parent_rels_packed_val = Napi::String::New(job->env, packed_parents);
-            if (job->env.IsExceptionPending()) {
-                RejectShardJobPending(job);
-                return;
-            }
-        }
     } else {
-        bool pack_parents = want_dirents && job->readdir_recursive;
-        size_t n_bytes = m - 1;
-        size_t p_bytes = pack_parents ? (m - 1) : 0;
-        for (size_t i = 0; i < m; ++i) {
-            const auto& ent = job->dir_entries[i];
-            if (!want_dirents && job->readdir_recursive && !ent.parent_rel.empty()) {
-                n_bytes += ent.parent_rel.size() + 1 + ent.name.size();
-            } else {
-                n_bytes += ent.name.size();
-            }
-            if (pack_parents) {
-                p_bytes += ent.parent_rel.size();
-            }
-        }
-        std::string packed_names;
-        packed_names.reserve(n_bytes);
-        std::string packed_parents;
-        if (pack_parents) {
-            packed_parents.reserve(p_bytes);
-        }
-        uint8_t* dp = want_dirents ? dtypes.Data() : nullptr;
-        for (size_t i = 0; i < m; ++i) {
-            const auto& ent = job->dir_entries[i];
-            if (!want_dirents && job->readdir_recursive && !ent.parent_rel.empty()) {
-                packed_names.append(ent.parent_rel);
-                packed_names.push_back('/');
-                packed_names.append(ent.name);
-            } else {
-                packed_names.append(ent.name);
-            }
-            if (i + 1 < m) packed_names.push_back('\0');
-            if (want_dirents) {
-                dp[i] = ent.d_type;
-                if (pack_parents) {
-                    packed_parents.append(ent.parent_rel);
-                    if (i + 1 < m) packed_parents.push_back('\0');
-                }
+        std::string packed_names = PackNulSeparatedStrings(m, [&](size_t i) {
+            return FormatReaddirEntryPath(rp.entries[i], include_parent);
+        });
+        if (want_dirents) {
+            uint8_t* dp = dtypes.Data();
+            for (size_t i = 0; i < m; ++i) {
+                dp[i] = rp.entries[i].d_type;
             }
         }
         names_packed_val = Napi::String::New(job->env, packed_names);
-        if (job->env.IsExceptionPending()) {
-            RejectShardJobPending(job);
-            return;
-        }
-        if (pack_parents) {
-            parent_rels_packed_val = Napi::String::New(job->env, packed_parents);
-            if (job->env.IsExceptionPending()) {
-                RejectShardJobPending(job);
-                return;
-            }
-        }
+        if (CheckPendingReject(job)) return;
+    }
+    if (m > 0 && pack_parents) {
+        std::string packed_parents = PackNulSeparatedStrings(m, [&](size_t i) -> std::string_view {
+            return rp.entries[i].parent_rel;
+        });
+        parent_rels_packed_val = Napi::String::New(job->env, packed_parents);
+        if (CheckPendingReject(job)) return;
     }
 
     Napi::Value stats_val = job->env.Null();
-    if (job->readdir_with_stat) {
-        Napi::Float64Array stats = Napi::Float64Array::New(job->env, job->stat_packed.size());
-        if (job->env.IsExceptionPending() || (job->stat_packed.size() > 0 && stats.Data() == nullptr)) {
-            RejectShardJobPending(job);
-            return;
-        }
-        if (!job->stat_packed.empty()) {
-            std::memcpy(stats.Data(), job->stat_packed.data(), job->stat_packed.size() * sizeof(double));
+    if (rp.with_stat) {
+        Napi::Float64Array stats = Napi::Float64Array::New(job->env, rp.stat_packed.size());
+        if (CheckPendingReject(job, rp.stat_packed.size() > 0 && stats.Data() == nullptr)) return;
+        if (!rp.stat_packed.empty()) {
+            std::memcpy(stats.Data(), rp.stat_packed.data(), rp.stat_packed.size() * sizeof(double));
         }
         stats_val = stats;
     }
 
     Napi::Object out = Napi::Object::New(job->env);
-    if (job->env.IsExceptionPending()) {
-        RejectShardJobPending(job);
-        return;
-    }
+    if (CheckPendingReject(job)) return;
     out.Set("names", names_val);
     out.Set("namesPacked", names_packed_val);
-    out.Set("parentRels", job->env.Null());
-    out.Set("parentRelsPacked", parent_rels_packed_val);
+    if (want_dirents && rp.recursive) {
+        out.Set("parentRelsPacked", parent_rels_packed_val);
+    }
     out.Set("dtypes", dtypes_val);
     out.Set("stats", stats_val);
     job->deferred.Resolve(out);
 }
 
 static inline void ResolveShardPosixJob(ShardedBatchJob* job) {
+    const auto& pp = job->posix_payload();
     if (job->job_errno != 0) {
-        const char* sys = job->posix_syscall_name ? job->posix_syscall_name : "posix";
-        job->deferred.Reject(CreateErrnoError(job->env, job->job_errno, sys, job->dir_path));
+        const char* sys = pp.syscall_name ? pp.syscall_name : "posix";
+        job->deferred.Reject(CreateErrnoError(job->env, job->job_errno, sys, pp.path));
         return;
     }
-    if (job->posix_op == POSIX_OP_READLINK_BATCH || job->posix_op == POSIX_OP_REALPATH_BATCH) {
+    if (pp.op == PosixOffloadOp::ReadlinkBatch || pp.op == PosixOffloadOp::RealpathBatch) {
         size_t n = job->items.size();
         bool any_err = false;
-        size_t total_bytes = n > 0 ? (n - 1) : 0;
         for (const auto& it : job->items) {
             if (it.saved_errno != 0) {
                 any_err = true;
-            } else {
-                total_bytes += it.owned_utf8.size();
+                break;
             }
         }
-        std::string packed;
-        packed.reserve(total_bytes);
-        for (size_t i = 0; i < n; ++i) {
-            if (job->items[i].saved_errno == 0) {
-                packed.append(job->items[i].owned_utf8);
-            }
-            if (i + 1 < n) packed.push_back('\0');
-        }
+        std::string packed = PackNulSeparatedStrings(n, [&](size_t i) -> std::string_view {
+            return (job->items[i].saved_errno == 0) ? std::string_view(job->items[i].owned_utf8) : std::string_view{};
+        });
         Napi::String packed_str = Napi::String::New(job->env, packed);
-        if (job->env.IsExceptionPending()) {
-            RejectShardJobPending(job);
-            return;
-        }
+        if (CheckPendingReject(job)) return;
         Napi::Value errs_val = job->env.Null();
         if (any_err) {
             Napi::Int32Array errs = Napi::Int32Array::New(job->env, n);
-            if (job->env.IsExceptionPending() || (n > 0 && errs.Data() == nullptr)) {
-                RejectShardJobPending(job);
-                return;
-            }
+            if (CheckPendingReject(job, n > 0 && errs.Data() == nullptr)) return;
             int32_t* ep = errs.Data();
             for (size_t i = 0; i < n; ++i) {
                 ep[i] = -job->items[i].saved_errno;
@@ -321,48 +252,36 @@ static inline void ResolveShardPosixJob(ShardedBatchJob* job) {
             errs_val = errs;
         }
         Napi::Object out = Napi::Object::New(job->env);
-        if (job->env.IsExceptionPending()) {
-            RejectShardJobPending(job);
-            return;
-        }
+        if (CheckPendingReject(job)) return;
         out.Set("packed", packed_str);
         out.Set("errs", errs_val);
         job->deferred.Resolve(out);
         return;
     }
-    if (job->posix_op == POSIX_OP_MKDIR_RECURSIVE) {
-        if (!job->posix_has_result) {
+    if (pp.op == PosixOffloadOp::MkdirRecursive) {
+        if (!pp.has_result) {
             job->deferred.Resolve(job->env.Undefined());
             return;
         }
-        Napi::String res_str = Napi::String::New(job->env, job->posix_result_str);
-        if (job->env.IsExceptionPending()) {
-            RejectShardJobPending(job);
-            return;
-        }
+        Napi::String res_str = Napi::String::New(job->env, pp.result_str);
+        if (CheckPendingReject(job)) return;
         job->deferred.Resolve(res_str);
         return;
     }
     bool returns_str_or_buf =
-        job->posix_op == POSIX_OP_READLINK ||
-        job->posix_op == POSIX_OP_REALPATH ||
-        job->posix_op == POSIX_OP_MKDTEMP;
+        pp.op == PosixOffloadOp::Readlink ||
+        pp.op == PosixOffloadOp::Realpath ||
+        pp.op == PosixOffloadOp::Mkdtemp;
     if (returns_str_or_buf) {
-        if (job->posix_return_buffer) {
+        if (pp.return_buffer) {
             Napi::Buffer<char> buf = Napi::Buffer<char>::Copy(
-                job->env, job->posix_result_str.data(), job->posix_result_str.size()
+                job->env, pp.result_str.data(), pp.result_str.size()
             );
-            if (job->env.IsExceptionPending()) {
-                RejectShardJobPending(job);
-                return;
-            }
+            if (CheckPendingReject(job)) return;
             job->deferred.Resolve(buf);
         } else {
-            Napi::String res_str = Napi::String::New(job->env, job->posix_result_str);
-            if (job->env.IsExceptionPending()) {
-                RejectShardJobPending(job);
-                return;
-            }
+            Napi::String res_str = Napi::String::New(job->env, pp.result_str);
+            if (CheckPendingReject(job)) return;
             job->deferred.Resolve(res_str);
         }
         return;
@@ -385,24 +304,13 @@ static inline void ResolveShardBatchJob(RingContext* ctx, ShardedBatchJob* job) 
     Napi::HandleScope scope(job->env);
     Napi::CallbackScope cb_scope(job->env, ctx->async_context);
 
-    switch (job->kind) {
-        case BATCH_JOB_WRITE:
-            ResolveShardWriteJob(job);
-            break;
-        case BATCH_JOB_STATX:
-            ResolveShardStatxJob(job);
-            break;
-        case BATCH_JOB_READDIR:
-            ResolveShardReaddirJob(job);
-            break;
-        case BATCH_JOB_POSIX:
-            ResolveShardPosixJob(job);
-            break;
-        case BATCH_JOB_READ:
-        default:
-            ResolveShardReadJob(job);
-            break;
-    }
+    std::visit(Overloaded{
+        [job](BatchWritePayload&)   { ResolveShardWriteJob(job); },
+        [job](BatchStatxPayload&)   { ResolveShardStatxJob(job); },
+        [job](BatchReaddirPayload&) { ResolveShardReaddirJob(job); },
+        [job](BatchPosixPayload&)   { ResolveShardPosixJob(job); },
+        [job](BatchReadPayload&)    { ResolveShardReadJob(job); },
+    }, job->payload);
 }
 
 #endif // URING_FS_INTERNAL_SHARD_COMPLETE_HPP

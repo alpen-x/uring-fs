@@ -23,31 +23,14 @@ static inline bool ParseDirRootArg(
         return true;
     }
     if (rootVal.IsString()) {
-        std::string dp = rootVal.As<Napi::String>().Utf8Value();
-        if (dp.find('\0') != std::string::npos) {
-            Napi::TypeError::New(env, "The 'rootDir' argument must not contain null bytes").ThrowAsJavaScriptException();
-            return false;
-        }
+        auto dp = ParsePathValue(env, rootVal, "rootDir");
+        if (!dp) return false;
         *out_dir_fd = AT_FDCWD;
-        *out_dir_path = std::move(dp);
+        *out_dir_path = std::move(*dp);
         return true;
     }
     Napi::TypeError::New(env, "The 'rootDir' argument must be a string path or numeric fd").ThrowAsJavaScriptException();
     return false;
-}
-
-static inline bool ParseRelPathArg(Napi::Env env, Napi::Value val, std::string* out) {
-    if (!val.IsString()) {
-        Napi::TypeError::New(env, "The 'relPath' argument must be a string").ThrowAsJavaScriptException();
-        return false;
-    }
-    std::string p = val.As<Napi::String>().Utf8Value();
-    if (p.find('\0') != std::string::npos) {
-        Napi::TypeError::New(env, "The 'relPath' argument must not contain null bytes").ThrowAsJavaScriptException();
-        return false;
-    }
-    *out = std::move(p);
-    return true;
 }
 
 static inline bool ParseResolveFlagsArg(Napi::Env env, Napi::Value val, uint64_t* out) {
@@ -68,173 +51,96 @@ static inline bool ParseResolveFlagsArg(Napi::Env env, Napi::Value val, uint64_t
     return true;
 }
 
-Napi::Value OpenHandleBeneathUring(const Napi::CallbackInfo& info) {
+struct BeneathTarget {
+    int dir_fd = AT_FDCWD;
+    std::string dir_path;
+    std::string rel_path;
+    uint64_t resolve_flags = static_cast<uint64_t>(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS);
+};
+
+static inline bool ParseBeneathTarget(const Napi::CallbackInfo& info, size_t resolve_idx, BeneathTarget* out) {
+    Napi::Env env = info.Env();
+    if (!ParseDirRootArg(env, info[0], &out->dir_fd, &out->dir_path)) return false;
+    auto rel = ParsePathArg(info, 1, "relPath");
+    if (!rel) return false;
+    out->rel_path = std::move(*rel);
+    if (info.Length() > resolve_idx && !ParseResolveFlagsArg(env, info[resolve_idx], &out->resolve_flags)) {
+        return false;
+    }
+    return true;
+}
+
+static inline IORequestBuilder BuildBeneath(RingContext* ctx, Napi::Env env, OperationType op, BeneathTarget&& t) {
+    return IORequestBuilder::ForBeneath(ctx, env, op, t.dir_fd, std::move(t.dir_path), std::move(t.rel_path), t.resolve_flags);
+}
+
+static Napi::Value OpenHandleBeneathUring(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (info.Length() < 2 || !info[1].IsString()) {
         Napi::TypeError::New(env, "Expected arguments: (rootFdOrPath, relPath: string, flags?: number, mode?: number, resolveFlags?: number)").ThrowAsJavaScriptException();
         return env.Null();
     }
-    int dir_fd = AT_FDCWD;
-    std::string dir_path;
-    if (!ParseDirRootArg(env, info[0], &dir_fd, &dir_path)) {
-        return env.Null();
-    }
-    std::string relPath;
-    if (!ParseRelPathArg(env, info[1], &relPath)) {
-        return env.Null();
-    }
+    BeneathTarget target;
+    if (!ParseBeneathTarget(info, 4, &target)) return env.Null();
     int openFlags = (info.Length() >= 3 && info[2].IsNumber()) ? info[2].As<Napi::Number>().Int32Value() : O_RDONLY;
     mode_t mode = (info.Length() >= 4 && info[3].IsNumber()) ? static_cast<mode_t>(info[3].As<Napi::Number>().Uint32Value()) : 0666;
-    uint64_t resolveFlags = static_cast<uint64_t>(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS);
-    if (info.Length() >= 5 && !ParseResolveFlagsArg(env, info[4], &resolveFlags)) {
-        return env.Null();
-    }
-
-    RingContext* ctx = GetContext(env);
-    if (!EnsureCredentialsSafe(ctx)) {
-        Napi::Promise::Deferred deferred = Napi::Promise::Deferred::New(env);
-        deferred.Reject(CreateErrnoError(env, EPERM, "io_uring", relPath));
-        return deferred.Promise();
-    }
-
-    RequestStage initStage = (dir_fd >= 0) ? STAGE_OPEN : STAGE_OPEN_DIRFD;
-    IORequest* req = new IORequest(ctx, env, OP_FH_OPEN, initStage, std::move(relPath));
-    req->dir_fd = dir_fd;
-    req->dir_path = std::move(dir_path);
-    req->open_flags = openFlags;
-    req->mode = mode;
-    req->use_openat2 = true;
-    req->resolve_flags = resolveFlags;
-    req->skip_linked = true;
-    return DispatchPathRequest(req);
+    return BuildBeneath(GetContext(env), env, OP_FH_OPEN, std::move(target))
+        .WithOpen(openFlags, mode)
+        .WithSkipLinked()
+        .DispatchPath();
 }
 
-Napi::Value ReadFileBeneathUring(const Napi::CallbackInfo& info) {
+static Napi::Value ReadFileBeneathUring(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (info.Length() < 2 || !info[1].IsString()) {
         Napi::TypeError::New(env, "Expected arguments: (rootFdOrPath, relPath: string, resolveFlags?: number, optimisticSize?: number)").ThrowAsJavaScriptException();
         return env.Null();
     }
-    int dir_fd = AT_FDCWD;
-    std::string dir_path;
-    if (!ParseDirRootArg(env, info[0], &dir_fd, &dir_path)) {
-        return env.Null();
-    }
-    std::string relPath;
-    if (!ParseRelPathArg(env, info[1], &relPath)) {
-        return env.Null();
-    }
-    uint64_t resolveFlags = static_cast<uint64_t>(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS);
-    if (info.Length() >= 3 && !ParseResolveFlagsArg(env, info[2], &resolveFlags)) {
-        return env.Null();
-    }
-
+    BeneathTarget target;
+    if (!ParseBeneathTarget(info, 2, &target)) return env.Null();
     RingContext* ctx = GetContext(env);
     size_t optimisticSize = ctx ? ctx->default_optimistic_read_size : DEFAULT_OPTIMISTIC_READ_SIZE;
     if (info.Length() >= 4 && info[3].IsNumber()) {
-        int64_t val = info[3].As<Napi::Number>().Int64Value();
-        if (val <= 0) optimisticSize = 0;
-        else if (static_cast<uint64_t>(val) > MAX_IO_CHUNK) optimisticSize = static_cast<size_t>(MAX_IO_CHUNK);
-        else optimisticSize = static_cast<size_t>(val);
+        optimisticSize = ClampOptimisticSize(info[3].As<Napi::Number>().Int64Value());
     }
-
-    RequestStage initStage = (dir_fd >= 0) ? STAGE_OPEN : STAGE_OPEN_DIRFD;
-    IORequest* req = new IORequest(ctx, env, OP_READ_FILE, initStage, std::move(relPath));
-    req->dir_fd = dir_fd;
-    req->dir_path = std::move(dir_path);
-    req->open_flags = O_RDONLY;
-    req->optimistic_read_size = optimisticSize;
-    req->use_openat2 = true;
-    req->resolve_flags = resolveFlags;
-    return DispatchPathRequest(req);
+    return BuildBeneath(ctx, env, OP_READ_FILE, std::move(target))
+        .WithOpen(O_RDONLY)
+        .WithOptimisticReadSize(optimisticSize)
+        .DispatchPath();
 }
 
-Napi::Value WriteFileBeneathUring(const Napi::CallbackInfo& info) {
+static Napi::Value WriteFileBeneathUring(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (info.Length() < 3 || !info[1].IsString() ||
         (!info[2].IsString() && !info[2].IsBuffer() && !info[2].IsTypedArray() && !info[2].IsDataView())) {
         Napi::TypeError::New(env, "Expected arguments: (rootFdOrPath, relPath: string, data, flags?: number, mode?: number, flush?: boolean, resolveFlags?: number)").ThrowAsJavaScriptException();
         return env.Null();
     }
-    int dir_fd = AT_FDCWD;
-    std::string dir_path;
-    if (!ParseDirRootArg(env, info[0], &dir_fd, &dir_path)) {
-        return env.Null();
-    }
-
-    char* view_ptr = nullptr;
-    size_t view_len = 0;
-    bool is_view = !info[2].IsString();
-    if (is_view && !ExtractArrayBufferView(info[2], &view_ptr, &view_len)) {
-        ThrowDetachedViewError(env);
-        return env.Null();
-    }
-
-    std::string relPath;
-    if (!ParseRelPathArg(env, info[1], &relPath)) {
-        return env.Null();
-    }
+    BeneathTarget target;
+    if (!ParseBeneathTarget(info, 6, &target)) return env.Null();
     int openFlags = (info.Length() >= 4 && info[3].IsNumber()) ? info[3].As<Napi::Number>().Int32Value() : (O_WRONLY | O_CREAT | O_TRUNC);
     mode_t mode = (info.Length() >= 5 && info[4].IsNumber()) ? static_cast<mode_t>(info[4].As<Napi::Number>().Uint32Value()) : 0666;
     bool flushAfterWrite = (info.Length() >= 6 && info[5].IsBoolean()) && info[5].As<Napi::Boolean>().Value();
-    uint64_t resolveFlags = static_cast<uint64_t>(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS);
-    if (info.Length() >= 7 && !ParseResolveFlagsArg(env, info[6], &resolveFlags)) {
-        return env.Null();
-    }
 
-    RequestStage initStage = (dir_fd >= 0) ? STAGE_OPEN : STAGE_OPEN_DIRFD;
-    IORequest* req = new IORequest(GetContext(env), env, OP_WRITE_FILE, initStage, std::move(relPath));
-    req->dir_fd = dir_fd;
-    req->dir_path = std::move(dir_path);
-    req->open_flags = openFlags;
-    req->mode = mode;
-    req->flush_after_write = flushAfterWrite;
-    req->use_openat2 = true;
-    req->resolve_flags = resolveFlags;
-
-    if (is_view) {
-        req->write_ptr = view_ptr;
-        req->size = view_len;
-        req->write_buf_ref = Napi::Persistent(info[2].As<Napi::Object>());
-    } else {
-        req->write_str_holder = info[2].As<Napi::String>().Utf8Value();
-        req->write_ptr = req->write_str_holder.data();
-        req->size = req->write_str_holder.size();
-    }
-    return DispatchPathRequest(req);
+    auto builder = BuildBeneath(GetContext(env), env, OP_WRITE_FILE, std::move(target));
+    builder.WithOpen(openFlags, mode, flushAfterWrite);
+    if (!builder.BindWritePayload(info[2])) return env.Null();
+    return builder.DispatchPath();
 }
 
-Napi::Value StatBeneathUring(const Napi::CallbackInfo& info) {
+static Napi::Value StatBeneathUring(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (info.Length() < 2 || !info[1].IsString()) {
         Napi::TypeError::New(env, "Expected arguments: (rootFdOrPath, relPath: string, isLstat?: boolean, resolveFlags?: number)").ThrowAsJavaScriptException();
         return env.Null();
     }
-    int dir_fd = AT_FDCWD;
-    std::string dir_path;
-    if (!ParseDirRootArg(env, info[0], &dir_fd, &dir_path)) {
-        return env.Null();
-    }
-    std::string relPath;
-    if (!ParseRelPathArg(env, info[1], &relPath)) {
-        return env.Null();
-    }
+    BeneathTarget target;
+    if (!ParseBeneathTarget(info, 3, &target)) return env.Null();
     bool isLstat = (info.Length() >= 3 && info[2].IsBoolean()) && info[2].As<Napi::Boolean>().Value();
-    uint64_t resolveFlags = static_cast<uint64_t>(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS);
-    if (info.Length() >= 4 && !ParseResolveFlagsArg(env, info[3], &resolveFlags)) {
-        return env.Null();
-    }
-
-    RequestStage initStage = (dir_fd >= 0) ? STAGE_OPEN : STAGE_OPEN_DIRFD;
-    IORequest* req = new IORequest(GetContext(env), env, isLstat ? OP_LSTAT : OP_STAT, initStage, std::move(relPath));
-    req->dir_fd = dir_fd;
-    req->dir_path = std::move(dir_path);
-    req->open_flags = O_PATH | (isLstat ? O_NOFOLLOW : 0);
-    req->mode = 0;
-    req->use_openat2 = true;
-    req->resolve_flags = resolveFlags;
-    req->skip_linked = true;
-    return DispatchPathRequest(req);
+    return BuildBeneath(GetContext(env), env, isLstat ? OP_LSTAT : OP_STAT, std::move(target))
+        .WithOpen(O_PATH | (isLstat ? O_NOFOLLOW : 0), 0)
+        .WithSkipLinked()
+        .DispatchPath();
 }
 
 #endif // URING_FS_INTERNAL_OPENAT2_OPS_HPP

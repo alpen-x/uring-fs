@@ -7,11 +7,7 @@ static inline bool CancelIORequestByToken(RingContext* ctx, uint64_t token) {
     if (!ctx || !ctx->ring_supported || ctx->shutting_down || token == 0) {
         return false;
     }
-    auto it = ctx->cancel_map.find(token);
-    if (it == ctx->cancel_map.end()) {
-        return false;
-    }
-    IORequest* req = it->second;
+    IORequest* req = ctx->cancel_map.find_ptr(token);
     if (!req || req->cancel_requested) {
         return false;
     }
@@ -79,12 +75,12 @@ static inline bool CancelIORequestByToken(RingContext* ctx, uint64_t token) {
     return true;
 }
 
-Napi::Value GetLastCancelToken(const Napi::CallbackInfo& info) {
+static Napi::Value GetLastCancelToken(const Napi::CallbackInfo& info) {
     RingContext* ctx = GetContext(info.Env());
     return Napi::Number::New(info.Env(), static_cast<double>(ctx ? ctx->last_cancel_token : 0ULL));
 }
 
-Napi::Value CancelRequestUring(const Napi::CallbackInfo& info) {
+static Napi::Value CancelRequestUring(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (info.Length() < 1 || !info[0].IsNumber()) {
         return Napi::Boolean::New(env, false);

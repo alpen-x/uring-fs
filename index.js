@@ -46,6 +46,7 @@ const {
   getRingStatus,
 } = require('./lib/backend');
 const { UringFileHandle } = require('./lib/file_handle');
+const { UringBufferLease, readView } = require('./lib/ops_zerocopy');
 const {
   readFile,
   readAt,
@@ -107,6 +108,8 @@ const {
 module.exports = {
   open,
   UringFileHandle,
+  UringBufferLease,
+  readView,
   readBatchAt,
   readv,
   writev,
