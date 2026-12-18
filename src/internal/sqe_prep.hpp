@@ -3,6 +3,13 @@
 
 #include "ring_state.hpp"
 
+static inline void BindSqeTargetDescriptor(struct io_uring_sqe* sqe, const IORequest* req) noexcept {
+    if (req->direct_slot >= 0) {
+        sqe->fd = req->direct_slot;
+        sqe->flags |= IOSQE_FIXED_FILE;
+    }
+}
+
 static void PrepSqeBody(struct io_uring_sqe* sqe, IORequest* req, RequestStage stage) {
     switch (stage) {
         case STAGE_OPEN_DIRFD:
@@ -53,28 +60,27 @@ static void PrepSqeBody(struct io_uring_sqe* sqe, IORequest* req, RequestStage s
         case STAGE_READ: {
             size_t remaining = req->size - req->offset;
             unsigned int chunk = remaining > MAX_IO_CHUNK ? static_cast<unsigned int>(MAX_IO_CHUNK) : static_cast<unsigned int>(remaining);
-            if (chunk == 0 && (req->op == OP_READ_AT || req->op == OP_FH_READ_AT || req->op == OP_READ_BATCH_AT)) {
+            if (chunk == 0 && (req->op == OP_READ_AT || req->op == OP_FH_READ_AT ||
+                               req->op == OP_READ_BATCH_AT || req->op == OP_READ_VIEW ||
+                               req->op == OP_FH_READ_VIEW_AT)) {
                 chunk = 1;
             }
             uint64_t read_offset = (req->file_offset == static_cast<uint64_t>(-1))
                 ? static_cast<uint64_t>(-1)
                 : (req->file_offset + req->offset);
-            if (req->direct_slot >= 0) {
-                io_uring_prep_read(sqe, req->direct_slot, req->buffer + req->offset, chunk, read_offset);
-                sqe->flags |= IOSQE_FIXED_FILE;
+            if (req->fixed_slot >= 0) {
+                io_uring_prep_read_fixed(sqe, req->fd, req->buffer + req->offset, chunk, read_offset, req->fixed_slot);
             } else {
                 io_uring_prep_read(sqe, req->fd, req->buffer + req->offset, chunk, read_offset);
             }
+            BindSqeTargetDescriptor(sqe, req);
             break;
         }
         case STAGE_READ_DIRECT_PAIR2:
             break;
         case STAGE_READV: {
-            int target = (req->direct_slot >= 0) ? req->direct_slot : req->fd;
-            io_uring_prep_readv(sqe, target, req->iovecs.data(), static_cast<unsigned>(req->iovecs.size()), req->file_offset);
-            if (req->direct_slot >= 0) {
-                sqe->flags |= IOSQE_FIXED_FILE;
-            }
+            io_uring_prep_readv(sqe, req->fd, req->iovecs.data(), static_cast<unsigned>(req->iovecs.size()), req->file_offset);
+            BindSqeTargetDescriptor(sqe, req);
             break;
         }
         case STAGE_WRITE: {
@@ -83,41 +89,35 @@ static void PrepSqeBody(struct io_uring_sqe* sqe, IORequest* req, RequestStage s
             uint64_t write_offset = (req->open_flags & O_APPEND || req->file_offset == static_cast<uint64_t>(-1))
                 ? static_cast<uint64_t>(-1)
                 : (req->file_offset + req->offset);
-            if (req->direct_slot >= 0 && req->op != OP_COPY_FILE) {
-                io_uring_prep_write(sqe, req->direct_slot, req->write_ptr + req->offset, chunk, write_offset);
-                sqe->flags |= IOSQE_FIXED_FILE;
-            } else {
-                int target_fd = (req->op == OP_COPY_FILE) ? req->dest_fd : req->fd;
-                io_uring_prep_write(sqe, target_fd, req->write_ptr + req->offset, chunk, write_offset);
+            int target_fd = (req->op == OP_COPY_FILE) ? req->dest_fd : req->fd;
+            io_uring_prep_write(sqe, target_fd, req->write_ptr + req->offset, chunk, write_offset);
+            if (req->op != OP_COPY_FILE) {
+                BindSqeTargetDescriptor(sqe, req);
             }
             break;
         }
         case STAGE_WRITEV: {
-            int target = (req->direct_slot >= 0) ? req->direct_slot : req->fd;
             uint64_t write_offset = (req->open_flags & O_APPEND || req->file_offset == static_cast<uint64_t>(-1))
                 ? static_cast<uint64_t>(-1)
                 : req->file_offset;
-            io_uring_prep_writev(sqe, target, req->iovecs.data(), static_cast<unsigned>(req->iovecs.size()), write_offset);
-            if (req->direct_slot >= 0) {
-                sqe->flags |= IOSQE_FIXED_FILE;
-            }
+            io_uring_prep_writev(sqe, req->fd, req->iovecs.data(), static_cast<unsigned>(req->iovecs.size()), write_offset);
+            BindSqeTargetDescriptor(sqe, req);
             break;
         }
         case STAGE_FALLOCATE: {
-            int target = (req->direct_slot >= 0) ? req->direct_slot : req->fd;
-            io_uring_prep_fallocate(sqe, target, req->falloc_mode, req->file_offset, req->size);
-            if (req->direct_slot >= 0) {
-                sqe->flags |= IOSQE_FIXED_FILE;
-            }
+            io_uring_prep_fallocate(sqe, req->fd, req->falloc_mode, req->file_offset, req->size);
+            BindSqeTargetDescriptor(sqe, req);
             break;
         }
         case STAGE_FADVISE: {
-            int target = (req->direct_slot >= 0) ? req->direct_slot : req->fd;
             off_t fadv_len = req->size > 0xffffffffULL ? static_cast<off_t>(0xffffffffULL) : static_cast<off_t>(req->size);
-            io_uring_prep_fadvise(sqe, target, req->file_offset, fadv_len, req->fadvise_advice);
-            if (req->direct_slot >= 0) {
-                sqe->flags |= IOSQE_FIXED_FILE;
-            }
+            io_uring_prep_fadvise(sqe, req->fd, req->file_offset, fadv_len, req->fadvise_advice);
+            BindSqeTargetDescriptor(sqe, req);
+            break;
+        }
+        case STAGE_FTRUNCATE: {
+            io_uring_prep_rw(IORING_OP_FTRUNCATE, sqe, req->fd, nullptr, 0, req->file_offset);
+            BindSqeTargetDescriptor(sqe, req);
             break;
         }
         case STAGE_COPY_SPLICE_IN: {
@@ -139,12 +139,8 @@ static void PrepSqeBody(struct io_uring_sqe* sqe, IORequest* req, RequestStage s
             break;
         }
         case STAGE_FSYNC:
-            if (req->direct_slot >= 0) {
-                io_uring_prep_fsync(sqe, req->direct_slot, req->fsync_flags);
-                sqe->flags |= IOSQE_FIXED_FILE;
-            } else {
-                io_uring_prep_fsync(sqe, req->fd, req->fsync_flags);
-            }
+            io_uring_prep_fsync(sqe, req->fd, req->fsync_flags);
+            BindSqeTargetDescriptor(sqe, req);
             break;
         case STAGE_CLOSE:
             io_uring_prep_close(sqe, req->fd);

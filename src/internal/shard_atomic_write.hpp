@@ -44,12 +44,12 @@ static inline bool PrepareBeneathAtomicParent(
 ) {
     if (orig_path.empty()) {
         *out_errno = ENOENT;
-        *out_sys = BATCH_SYS_OPEN;
+        *out_sys = BatchSyscallId::Open;
         return false;
     }
     if (orig_path.back() == '/') {
         *out_errno = EISDIR;
-        *out_sys = BATCH_SYS_OPEN;
+        *out_sys = BatchSyscallId::Open;
         return false;
     }
     size_t slash = orig_path.rfind('/');
@@ -60,12 +60,12 @@ static inline bool PrepareBeneathAtomicParent(
 
     if (base.empty() || base == ".") {
         *out_errno = EISDIR;
-        *out_sys = BATCH_SYS_OPEN;
+        *out_sys = BatchSyscallId::Open;
         return false;
     }
     if (base == "..") {
         *out_errno = ((resolve_flags & RESOLVE_IN_ROOT) != 0) ? EISDIR : EXDEV;
-        *out_sys = BATCH_SYS_OPENAT2;
+        *out_sys = BatchSyscallId::Openat2;
         return false;
     }
     if (parent_rel == ".") {
@@ -89,7 +89,7 @@ static inline bool PrepareBeneathAtomicParent(
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         *out_errno = errno;
-        *out_sys = BATCH_SYS_OPENAT2;
+        *out_sys = BatchSyscallId::Openat2;
         return false;
     }
     owned_fds.emplace_back(static_cast<int>(fd));
@@ -115,7 +115,7 @@ static inline void RenameAtomicBatchOnRing(
         } while (r < 0 && errno == EINTR);
         if (r < 0) {
             job->items[e.item_idx].saved_errno = errno;
-            job->items[e.item_idx].syscall_id = BATCH_SYS_WRITE;
+            job->items[e.item_idx].syscall_id = BatchSyscallId::Write;
             CleanupAtomicTempFile(e.dir_fd, e.tmp_path);
         }
     };
@@ -168,14 +168,14 @@ static inline void RenameAtomicBatchOnRing(
                 rename_fallback(e);
             } else {
                 job->items[e.item_idx].saved_errno = err;
-                job->items[e.item_idx].syscall_id = BATCH_SYS_WRITE;
+                job->items[e.item_idx].syscall_id = BatchSyscallId::Write;
                 CleanupAtomicTempFile(e.dir_fd, e.tmp_path);
             }
         },
         [&](size_t pos, int fatal_err) {
             const AtomicRenameEntry& e = entries[pos];
             job->items[e.item_idx].saved_errno = fatal_err;
-            job->items[e.item_idx].syscall_id = BATCH_SYS_WRITE;
+            job->items[e.item_idx].syscall_id = BatchSyscallId::Write;
             CleanupAtomicTempFile(e.dir_fd, e.tmp_path);
         }
     );

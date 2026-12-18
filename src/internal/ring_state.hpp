@@ -1,10 +1,11 @@
 #ifndef URING_FS_INTERNAL_RING_STATE_HPP
 #define URING_FS_INTERNAL_RING_STATE_HPP
 
+#include "ring_init_restrictions.hpp"
 #include "ring_types.hpp"
 #include "ring_tables.hpp"
+#include "fixed_buffers.hpp"
 #include "sharded_ring_pool.hpp"
-#include <unordered_map>
 
 struct RingContext {
     static constexpr int SHUTDOWN_DRAIN_TIMEOUT_MS = 250;
@@ -15,7 +16,9 @@ struct RingContext {
     uint32_t restricted_opcodes_count = 0;
     bool cached_probe_restricted = false;
     int cached_probe_errno = -ENOSYS;
+    bool ftruncate_supported = false;
     DirectSlotTable direct_slots;
+    FixedBufferArena fixed_buffers;
     size_t default_optimistic_read_size = DEFAULT_OPTIMISTIC_READ_SIZE;
     OptimisticBufferPool optimistic_pool;
 
@@ -45,7 +48,7 @@ struct RingContext {
     IORequest* live_requests_head = nullptr;
     uint64_t next_cancel_token = 0;
     uint64_t last_cancel_token = 0;
-    std::unordered_map<uint64_t, IORequest*> cancel_map;
+    FlatCancelMap cancel_map;
     RingStats stats;
     uint32_t pending_uv_closes = 0;
     napi_async_cleanup_hook_handle async_cleanup_handle = nullptr;
@@ -105,6 +108,14 @@ struct RingContext {
         uv_close(reinterpret_cast<uv_handle_t*>(h), OnUvHandleClosed);
     }
 
+    inline void RecordBatchSubmission(size_t weight) noexcept {
+        active_requests += weight;
+        stats.total_requests += weight;
+        if (active_requests > stats.peak_in_flight) {
+            stats.peak_in_flight = active_requests;
+        }
+    }
+
     inline void TeardownShardPool() {
         if (shard_pool) {
             shard_pool->StopThreads();
@@ -141,8 +152,11 @@ struct RingContext {
                     ::close(res);
                 }
             });
+            fixed_buffers.Shutdown(&ring, env, ring_quiescent);
             io_uring_queue_exit(&ring);
             ring_supported = false;
+        } else {
+            fixed_buffers.Shutdown(nullptr, env, true);
         }
         pending_pair2_queue.clear();
         pending_queue.clear();
@@ -172,6 +186,7 @@ struct RingContext {
         restricted_opcodes_count = 0;
         cached_probe_restricted = false;
         cached_probe_errno = -ENOSYS;
+        ftruncate_supported = false;
         unsupported_reason.clear();
         if (cleanup_handle != nullptr) {
             if (pending_uv_closes == 0) {
@@ -206,176 +221,33 @@ static inline int InitRingWithRestrictionsAndBestFlags(RingContext* ctx, unsigne
     ctx->restricted_opcodes_count = 0;
     ctx->cached_probe_restricted = false;
     ctx->cached_probe_errno = -ENOSYS;
+    ctx->ftruncate_supported = false;
     ctx->direct_slots.Reset();
 
-    if (ctx->restrictions_enabled_config) {
-        int ret = InitRingWithBestFlags(depth, &ctx->ring, IORING_SETUP_R_DISABLED);
-        if (ret == 0) {
-            uint32_t registered_count = 0;
-            int rret = ApplyRingRestrictions(&ctx->ring, &registered_count);
-            if (rret == 0) {
-                ctx->ring_restrictions_supported = true;
-                ctx->restricted_opcodes_count = registered_count;
-                ctx->direct_slots.Init(&ctx->ring);
-                ProbeDisallowedOpcodeIdle(&ctx->ring, &ctx->cached_probe_restricted, &ctx->cached_probe_errno);
-                return 0;
-            }
-            io_uring_queue_exit(&ctx->ring);
-            ctx->direct_slots.Reset();
-        }
-    }
-
-    int ret = InitRingWithBestFlags(depth, &ctx->ring, 0);
+    int ret = InitRingRestrictedOrPlain(
+        depth,
+        &ctx->ring,
+        ctx->restrictions_enabled_config,
+        false,
+        -1,
+        &ctx->ring_restrictions_supported,
+        &ctx->restricted_opcodes_count
+    );
     if (ret == 0) {
         ctx->direct_slots.Init(&ctx->ring);
         ProbeDisallowedOpcodeIdle(&ctx->ring, &ctx->cached_probe_restricted, &ctx->cached_probe_errno);
+        if (!ctx->ring_restrictions_supported || ctx->restricted_opcodes_count >= ALLOWED_URING_FS_OPCODES_COUNT_69) {
+            struct io_uring_probe* probe = io_uring_get_probe_ring(&ctx->ring);
+            if (probe != nullptr) {
+                ctx->ftruncate_supported = (io_uring_opcode_supported(probe, IORING_OP_FTRUNCATE) != 0);
+                io_uring_free_probe(probe);
+            }
+        }
     }
     return ret;
 }
 
-static inline bool AllocateReadBuffer(IORequest* req) {
-    if (req->buffer != nullptr) {
-        return true;
-    }
-    RingContext* ctx = req->ctx;
-    if (!ctx) {
-        return false;
-    }
-    if (req->size <= ctx->default_optimistic_read_size && ctx->default_optimistic_read_size > 0) {
-        req->buffer = ctx->optimistic_pool.Acquire(ctx->default_optimistic_read_size, ctx->default_optimistic_read_size);
-        req->buffer_capacity = req->buffer ? ctx->default_optimistic_read_size : 0;
-    } else {
-        size_t alloc_size = req->size > 0 ? req->size : 1;
-        req->buffer = static_cast<char*>(std::malloc(alloc_size));
-        req->buffer_capacity = req->buffer ? alloc_size : 0;
-    }
-    return req->buffer != nullptr;
-}
-
-inline IORequest::IORequest(RingContext* c, Napi::Env e, OperationType o, RequestStage initial_stage, std::string p)
-    : ctx(c),
-      env(e),
-      deferred(Napi::Promise::Deferred::New(e)),
-      op(o),
-      stage(initial_stage),
-      path(std::move(p)),
-      fd(-1),
-      dest_fd(-1),
-      open_flags(0),
-      copy_flags(0),
-      access_mode(0),
-      fsync_flags(0),
-      flush_after_write(false),
-      mode(0666),
-      direct_slot(-1),
-      is_linked_chain(false),
-      pending_linked_cqes(0),
-      linked_stage_index(0),
-      open_succeeded(false),
-      needs_retry(false),
-      skip_linked(false),
-      owns_descriptor(true),
-      buffer_is_external(false),
-      optimistic_read(false),
-      optimistic_read_size(0),
-      buffer(nullptr),
-      buffer_capacity(0),
-      write_ptr(nullptr),
-      size(0),
-      offset(0),
-      file_offset(0),
-      write_offset(0),
-      splice_in_pipe(0),
-      falloc_mode(0),
-      fadvise_advice(0),
-      current_slice_idx(0),
-      saved_errno(0),
-      failed_syscall(nullptr) {
-    pipefd[0] = -1;
-    pipefd[1] = -1;
-    stx.stx_mask = 0;
-    stx.stx_mode = 0;
-    stx.stx_size = 0;
-    prev_live = nullptr;
-    if (ctx != nullptr) {
-        cancel_token = ++ctx->next_cancel_token;
-        ctx->cancel_map.emplace(cancel_token, this);
-        next_live = ctx->live_requests_head;
-        if (ctx->live_requests_head != nullptr) {
-            ctx->live_requests_head->prev_live = this;
-        }
-        ctx->live_requests_head = this;
-    } else {
-        next_live = nullptr;
-    }
-}
-
-inline IORequest::~IORequest() {
-    if (ctx != nullptr && cancel_token != 0) {
-        ctx->cancel_map.erase(cancel_token);
-        cancel_token = 0;
-    }
-    if (prev_live != nullptr) {
-        prev_live->next_live = next_live;
-    } else if (ctx != nullptr && ctx->live_requests_head == this) {
-        ctx->live_requests_head = next_live;
-    }
-    if (next_live != nullptr) {
-        next_live->prev_live = prev_live;
-    }
-    prev_live = nullptr;
-    next_live = nullptr;
-
-    if (buffer != nullptr && !buffer_is_external) {
-        if (ctx != nullptr) {
-            ctx->optimistic_pool.Release(buffer, buffer_capacity, ctx->default_optimistic_read_size);
-        } else {
-            std::free(buffer);
-        }
-        buffer = nullptr;
-    }
-    for (auto& s : batch_slices) {
-        if (s.buffer != nullptr) {
-            std::free(s.buffer);
-            s.buffer = nullptr;
-        }
-    }
-    if (owns_descriptor) {
-        if (direct_slot >= 0 && direct_slot < DIRECT_FD_TABLE_SIZE &&
-            ctx != nullptr && ctx->ring_supported && ctx->direct_slots.supported) {
-            int empty_fd = -1;
-            io_uring_register_files_update(&ctx->ring, static_cast<unsigned>(direct_slot), &empty_fd, 1);
-            ctx->direct_slots.Free(direct_slot);
-            direct_slot = -1;
-        }
-        if (fd >= 0) {
-            close(fd);
-            fd = -1;
-        }
-        if (dest_fd >= 0) {
-            close(dest_fd);
-            dest_fd = -1;
-        }
-    }
-    if (owns_dir_fd && dir_fd >= 0) {
-        close(dir_fd);
-        dir_fd = AT_FDCWD;
-        owns_dir_fd = false;
-    }
-    if (pipefd[0] >= 0) {
-        close(pipefd[0]);
-        pipefd[0] = -1;
-    }
-    if (pipefd[1] >= 0) {
-        close(pipefd[1]);
-        pipefd[1] = -1;
-    }
-    if (!write_buf_ref.IsEmpty()) {
-        write_buf_ref.Reset();
-    }
-}
-
-
+#include "io_request_lifecycle.hpp"
 #include "ring_lifecycle.hpp"
 
 #endif // URING_FS_INTERNAL_RING_STATE_HPP

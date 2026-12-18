@@ -59,6 +59,15 @@ struct DirectSlotTable {
         }
     }
 
+    inline void UnregisterAndFree(struct io_uring* r, int slot) noexcept {
+        if (slot < 0 || slot >= DIRECT_FD_TABLE_SIZE) return;
+        if (r != nullptr && supported) {
+            int empty_fd = -1;
+            io_uring_register_files_update(r, static_cast<unsigned>(slot), &empty_fd, 1);
+        }
+        Free(slot);
+    }
+
     inline bool IsValidHandleSlot(int slot) const {
         return supported && slot >= 0 && slot < DIRECT_FD_TABLE_SIZE && allocated[slot] && is_handle[slot];
     }
@@ -141,6 +150,116 @@ static_assert(
     "OptimisticBufferPool must be non-copyable and non-movable"
 );
 
+struct FlatCancelMap {
+    struct Entry {
+        uint64_t key = 0;
+        IORequest* val = nullptr;
+    };
+
+    static constexpr size_t INITIAL_CAPACITY = 256;
+
+    std::vector<Entry> entries_;
+    size_t size_ = 0;
+
+    FlatCancelMap() : entries_(INITIAL_CAPACITY) {}
+    ~FlatCancelMap() = default;
+    FlatCancelMap(const FlatCancelMap&) = delete;
+    FlatCancelMap& operator=(const FlatCancelMap&) = delete;
+    FlatCancelMap(FlatCancelMap&&) = delete;
+    FlatCancelMap& operator=(FlatCancelMap&&) = delete;
+
+    [[nodiscard]] static constexpr size_t HashIndex(uint64_t key, size_t mask) noexcept {
+        return static_cast<size_t>((key * 11400714819323198485ULL) >> 32) & mask;
+    }
+
+    inline void Rehash(size_t new_cap) {
+        std::vector<Entry> next(new_cap);
+        size_t mask = new_cap - 1U;
+        for (const Entry& e : entries_) {
+            if (e.key == 0) continue;
+            size_t idx = HashIndex(e.key, mask);
+            while (next[idx].key != 0) {
+                idx = (idx + 1U) & mask;
+            }
+            next[idx] = e;
+        }
+        entries_.swap(next);
+    }
+
+    inline void emplace(uint64_t key, IORequest* val) {
+        insert_or_assign(key, val);
+    }
+
+    inline void insert_or_assign(uint64_t key, IORequest* val) {
+        if (key == 0) return;
+        if (entries_.empty()) {
+            entries_.assign(INITIAL_CAPACITY, Entry{});
+        } else if ((size_ + 1U) * 10U > entries_.size() * 7U) {
+            Rehash(entries_.size() * 2U);
+        }
+        size_t mask = entries_.size() - 1U;
+        size_t idx = HashIndex(key, mask);
+        while (entries_[idx].key != 0) {
+            if (entries_[idx].key == key) {
+                entries_[idx].val = val;
+                return;
+            }
+            idx = (idx + 1U) & mask;
+        }
+        entries_[idx] = Entry{key, val};
+        ++size_;
+    }
+
+    [[nodiscard]] inline IORequest* find_ptr(uint64_t key) const noexcept {
+        if (key == 0 || entries_.empty()) return nullptr;
+        size_t mask = entries_.size() - 1U;
+        size_t idx = HashIndex(key, mask);
+        while (entries_[idx].key != 0) {
+            if (entries_[idx].key == key) {
+                return entries_[idx].val;
+            }
+            idx = (idx + 1U) & mask;
+        }
+        return nullptr;
+    }
+
+    inline bool erase(uint64_t key) noexcept {
+        if (key == 0 || entries_.empty()) return false;
+        size_t mask = entries_.size() - 1U;
+        size_t idx = HashIndex(key, mask);
+        while (entries_[idx].key != 0) {
+            if (entries_[idx].key == key) {
+                size_t hole = idx;
+                size_t cur = (hole + 1U) & mask;
+                while (entries_[cur].key != 0) {
+                    size_t natural = HashIndex(entries_[cur].key, mask);
+                    if (((hole - natural) & mask) < ((cur - natural) & mask)) {
+                        entries_[hole] = entries_[cur];
+                        hole = cur;
+                    }
+                    cur = (cur + 1U) & mask;
+                }
+                entries_[hole] = Entry{};
+                --size_;
+                return true;
+            }
+            idx = (idx + 1U) & mask;
+        }
+        return false;
+    }
+
+    inline void clear() noexcept {
+        for (Entry& e : entries_) {
+            e = Entry{};
+        }
+        size_ = 0;
+    }
+
+    [[nodiscard]] inline size_t size() const noexcept {
+        return size_;
+    }
+};
+
 #ifdef URING_FS_ENABLE_FAULT_INJECTION
 struct FaultInjectionConfig {
     bool active = false;
@@ -149,6 +268,7 @@ struct FaultInjectionConfig {
     bool next_write_zero = false;
     int next_pair2_short_bytes = 0;
     int next_read_at_short_bytes = 0;
+    bool force_ftruncate_opcode = false;
 
     inline void UpdateActive() {
         active = (next_cqe1_errno != 0) ||

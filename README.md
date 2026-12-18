@@ -228,6 +228,14 @@ const ac = new AbortController();
 setTimeout(() => ac.abort(), 10);
 await readFile('/srv/workspace/large.bin', { signal: ac.signal }).catch(() => {});
 await rm('/srv/workspace/tmp-dir', { recursive: true, force: true });
+
+// 9. v1.6.0 Zero-Copy Registered Fixed Buffers (IORING_REGISTER_BUFFERS + READ_FIXED):
+configure({ fixedBuffers: 'lazy', fixedBufferSlots: 64, fixedReadMaxBytes: 4096 });
+{
+  using lease = await readView('/srv/workspace/data.bin', { offset: 0, length: 4096 });
+  // lease.zeroCopy === true on Linux io_uring; lease.view / lease.buffer point directly into registered memory
+  console.log(lease.bytesRead, lease.zeroCopy);
+} // automatically calls lease[Symbol.dispose]() -> lease.release()
 ```
 
 ---
@@ -237,6 +245,9 @@ await rm('/srv/workspace/tmp-dir', { recursive: true, force: true });
 | Function | Kernel `io_uring` Opcode(s) | Description |
 | :--- | :--- | :--- |
 | `readBatchAt(path, ranges, options?)` | `OPENAT_DIRECT` ➔ `N * READ` ➔ `CLOSE_DIRECT` *(`IOSQE_IO_LINK`)* | Batched positional read of multiple ranges in a single kernel roundtrip |
+| `readView(path, options?)` | `OPENAT_DIRECT` ➔ `READ_FIXED` ➔ `CLOSE_DIRECT` *(`IOSQE_IO_LINK`)* | Zero-copy read into kernel-registered fixed buffer returning a disposable `UringBufferLease` |
+| `fh.readViewAt(offset, length?, options?)` | `READ_FIXED` *(1-SQE)* | Zero-copy positional read on `UringFileHandle` returning a disposable `UringBufferLease` |
+| `UringBufferLease` | *(Class)* | Disposable lease (`view`, `buffer`, `bytesRead`, `zeroCopy`, `release()`, `[Symbol.dispose]()`) |
 | `readv(path, buffers, position?, options?)` | `OPENAT_DIRECT` ➔ `READV` ➔ `CLOSE_DIRECT` *(`IOSQE_IO_LINK`)* | Vectored scatter read into multiple buffers |
 | `writev(path, buffers, position?, options?)` | `OPENAT_DIRECT` ➔ `WRITEV` ➔ `CLOSE_DIRECT` *(`IOSQE_IO_LINK`)* | Vectored gather write from multiple buffers |
 | `fallocate(path, offset, length, mode?, options?)` | `OPENAT_DIRECT` ➔ `FALLOCATE` ➔ `CLOSE_DIRECT` *(`IOSQE_IO_LINK`)* | Direct disk space pre-allocation |
@@ -287,6 +298,11 @@ setOptimisticReadSize(65536);              // 64 KB
 
 // Or override per readFile call:
 const data = await readFile('medium-asset.bin', { optimisticReadSize: 262144 });
+
+// Tune Registered Fixed Buffers (default: 'lazy', 64 slots x 64 KB, opportunistic READ_FIXED <= 4096 B)
+configure({ fixedBuffers: 'eager', fixedBufferSlots: 64, fixedReadMaxBytes: 4096 });
+// Disable fixed-buffer registration (defers unregister cleanly if leases are still held)
+configure({ fixedBuffers: false });
 
 // 1. Default: Fallback to node:fs/promises
 configure({ fallback: 'fs' });

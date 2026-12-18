@@ -15,6 +15,121 @@ static inline void RejectWithPendingExceptionOrErrno(IORequest* req, const char*
     req->deferred.Reject(CreateErrnoError(req->env, ENOMEM, syscall, req->path, req->dest_path));
 }
 
+static inline void ResolveBufferOrReject(IORequest* req, Napi::Buffer<char> out) {
+    if (req->env.IsExceptionPending()) {
+        RejectWithPendingExceptionOrErrno(req, "read");
+    } else {
+        req->deferred.Resolve(out);
+    }
+}
+
+static inline void MaterializeReadBufferResult(RingContext* ctx, IORequest* req) {
+    if (req->fixed_slot >= 0) {
+        Napi::Buffer<char> out = (req->size == 0 || !req->buffer)
+            ? Napi::Buffer<char>::New(req->env, 0)
+            : Napi::Buffer<char>::Copy(req->env, req->buffer, req->size);
+        ResolveBufferOrReject(req, out);
+        ctx->fixed_buffers.ReleaseAndDrainIdle(
+            req->fixed_lease_id, &ctx->ring, ctx->ring_supported, req->env
+        );
+        req->fixed_slot = -1;
+        req->fixed_lease_id = 0;
+        return;
+    }
+    if (req->size == 0 || !req->buffer) {
+        ResolveBufferOrReject(req, Napi::Buffer<char>::New(req->env, 0));
+        return;
+    }
+    if (req->buffer_capacity > 0 &&
+        req->buffer_capacity == ctx->default_optimistic_read_size &&
+        req->size <= ctx->default_optimistic_read_size &&
+        req->size <= OPTIMISTIC_COPY_THRESHOLD) {
+        ResolveBufferOrReject(req, Napi::Buffer<char>::Copy(req->env, req->buffer, req->size));
+        return;
+    }
+    char* raw_buf = req->buffer;
+    size_t len = req->size;
+    if (req->buffer_capacity > len) {
+        char* shrunk = static_cast<char*>(std::realloc(raw_buf, len));
+        if (shrunk) {
+            raw_buf = shrunk;
+            req->buffer = shrunk;
+            req->buffer_capacity = len;
+        }
+    }
+    Napi::Buffer<char> out = Napi::Buffer<char>::New(
+        req->env, raw_buf, len, [](Napi::Env, char* data) { std::free(data); }
+    );
+    if (req->env.IsExceptionPending()) {
+        RejectWithPendingExceptionOrErrno(req, "read");
+        return;
+    }
+    req->buffer = nullptr;
+    req->buffer_capacity = 0;
+    req->deferred.Resolve(out);
+}
+
+static inline void ResolveSuccessfulRequest(RingContext* ctx, IORequest* req) {
+    switch (req->op) {
+        case OP_READ_FILE:
+        case OP_READ_AT:
+        case OP_FH_READ_AT:
+            MaterializeReadBufferResult(ctx, req);
+            return;
+        case OP_READ_VIEW:
+        case OP_FH_READ_VIEW_AT: {
+            Napi::Object leaseObj = Napi::Object::New(req->env);
+            leaseObj.Set("slot", Napi::Number::New(req->env, req->fixed_slot));
+            leaseObj.Set("leaseId", Napi::Number::New(req->env, static_cast<double>(req->fixed_lease_id)));
+            leaseObj.Set("bytesRead", Napi::Number::New(req->env, static_cast<double>(req->size)));
+            req->fixed_slot = -1;
+            req->fixed_lease_id = 0;
+            req->deferred.Resolve(leaseObj);
+            return;
+        }
+        case OP_READ_BATCH_AT: {
+            Napi::Array arr = Napi::Array::New(req->env, req->batch_slices.size());
+            for (size_t i = 0; i < req->batch_slices.size(); ++i) {
+                const auto& s = req->batch_slices[i];
+                Napi::Buffer<char> slice_buf = (s.bytes_read == 0 || !s.buffer)
+                    ? Napi::Buffer<char>::New(req->env, 0)
+                    : Napi::Buffer<char>::Copy(req->env, s.buffer, s.bytes_read);
+                if (req->env.IsExceptionPending()) {
+                    RejectWithPendingExceptionOrErrno(req, "read");
+                    return;
+                }
+                arr.Set(static_cast<uint32_t>(i), slice_buf);
+            }
+            req->deferred.Resolve(arr);
+            return;
+        }
+        case OP_FH_OPEN: {
+            Napi::Object handleObj = Napi::Object::New(req->env);
+            handleObj.Set("fd", Napi::Number::New(req->env, req->fd));
+            handleObj.Set("directSlot", Napi::Number::New(req->env, req->direct_slot));
+            req->deferred.Resolve(handleObj);
+            return;
+        }
+        case OP_WRITE_FILE:
+        case OP_WRITEV:
+        case OP_READV:
+        case OP_FH_READ:
+        case OP_FH_WRITE:
+        case OP_FH_READV:
+        case OP_FH_WRITEV:
+            req->deferred.Resolve(Napi::Number::New(req->env, static_cast<double>(req->size)));
+            return;
+        case OP_STAT:
+        case OP_LSTAT:
+        case OP_FH_STAT:
+            req->deferred.Resolve(BuildStatObject(req->env, req->stx));
+            return;
+        default:
+            req->deferred.Resolve(req->env.Undefined());
+            return;
+    }
+}
+
 static inline void ResolveFinishedRequests(RingContext* ctx, std::vector<IORequest*>& finished_requests) {
     if (finished_requests.empty()) return;
 
@@ -23,107 +138,19 @@ static inline void ResolveFinishedRequests(RingContext* ctx, std::vector<IOReque
     Napi::CallbackScope callback_scope(cb_env, ctx->async_context);
 
     for (IORequest* req : finished_requests) {
-        if (req->saved_errno != 0) {
-            req->deferred.Reject(
-                CreateErrnoError(req->env, req->saved_errno, req->failed_syscall, req->path, req->dest_path)
-            );
-        } else {
-            switch (req->op) {
-                case OP_READ_FILE:
-                case OP_READ_AT:
-                case OP_FH_READ_AT: {
-                    if (req->size == 0 || !req->buffer) {
-                        Napi::Buffer<char> out = Napi::Buffer<char>::New(req->env, 0);
-                        if (req->env.IsExceptionPending()) {
-                            RejectWithPendingExceptionOrErrno(req, "read");
-                        } else {
-                            req->deferred.Resolve(out);
-                        }
-                    } else if (req->buffer_capacity > 0 &&
-                               req->buffer_capacity == ctx->default_optimistic_read_size &&
-                               req->size <= ctx->default_optimistic_read_size &&
-                               req->size <= OPTIMISTIC_COPY_THRESHOLD) {
-                        Napi::Buffer<char> out = Napi::Buffer<char>::Copy(req->env, req->buffer, req->size);
-                        if (req->env.IsExceptionPending()) {
-                            RejectWithPendingExceptionOrErrno(req, "read");
-                        } else {
-                            req->deferred.Resolve(out);
-                        }
-                    } else {
-                        char* raw_buf = req->buffer;
-                        size_t len = req->size;
-                        if (req->buffer_capacity > len) {
-                            char* shrunk = static_cast<char*>(std::realloc(raw_buf, len));
-                            if (shrunk) {
-                                raw_buf = shrunk;
-                                req->buffer = shrunk;
-                                req->buffer_capacity = len;
-                            }
-                        }
-                        Napi::Buffer<char> out = Napi::Buffer<char>::New(
-                            req->env, raw_buf, len, [](Napi::Env, char* data) { std::free(data); }
-                        );
-                        if (req->env.IsExceptionPending()) {
-                            RejectWithPendingExceptionOrErrno(req, "read");
-                        } else {
-                            req->buffer = nullptr;
-                            req->buffer_capacity = 0;
-                            req->deferred.Resolve(out);
-                        }
-                    }
-                    break;
-                }
-                case OP_READ_BATCH_AT: {
-                    Napi::Array arr = Napi::Array::New(req->env, req->batch_slices.size());
-                    bool failed = false;
-                    for (size_t i = 0; i < req->batch_slices.size(); ++i) {
-                        const auto& s = req->batch_slices[i];
-                        Napi::Buffer<char> slice_buf = (s.bytes_read == 0 || !s.buffer)
-                            ? Napi::Buffer<char>::New(req->env, 0)
-                            : Napi::Buffer<char>::Copy(req->env, s.buffer, s.bytes_read);
-                        if (req->env.IsExceptionPending()) {
-                            RejectWithPendingExceptionOrErrno(req, "read");
-                            failed = true;
-                            break;
-                        }
-                        arr.Set(static_cast<uint32_t>(i), slice_buf);
-                    }
-                    if (!failed) {
-                        req->deferred.Resolve(arr);
-                    }
-                    break;
-                }
-                case OP_FH_OPEN: {
-                    Napi::Object handleObj = Napi::Object::New(req->env);
-                    handleObj.Set("fd", Napi::Number::New(req->env, req->fd));
-                    handleObj.Set("directSlot", Napi::Number::New(req->env, req->direct_slot));
-                    req->deferred.Resolve(handleObj);
-                    break;
-                }
-                case OP_WRITE_FILE:
-                case OP_WRITEV:
-                case OP_READV:
-                case OP_FH_READ:
-                case OP_FH_WRITE:
-                case OP_FH_READV:
-                case OP_FH_WRITEV:
-                    req->deferred.Resolve(Napi::Number::New(req->env, static_cast<double>(req->size)));
-                    break;
-                case OP_STAT:
-                case OP_LSTAT:
-                case OP_FH_STAT:
-                    req->deferred.Resolve(BuildStatObject(req->env, req->stx));
-                    break;
-                default:
-                    req->deferred.Resolve(req->env.Undefined());
-                    break;
+        if (!req->delegated_to_shard) {
+            if (req->saved_errno != 0) {
+                req->deferred.Reject(
+                    CreateErrnoError(req->env, req->saved_errno, req->failed_syscall, req->path, req->dest_path)
+                );
+            } else {
+                ResolveSuccessfulRequest(ctx, req);
             }
-        }
-
-        if (req->owns_dir_fd && req->dir_fd >= 0) {
-            EnqueueAsyncClose(ctx, req->dir_fd);
-            req->dir_fd = AT_FDCWD;
-            req->owns_dir_fd = false;
+            if (req->owns_dir_fd && req->dir_fd >= 0) {
+                EnqueueAsyncClose(ctx, req->dir_fd);
+                req->dir_fd = AT_FDCWD;
+                req->owns_dir_fd = false;
+            }
         }
         delete req;
         if (ctx->active_requests > 0) {
@@ -170,7 +197,7 @@ static void ProcessCompletions(RingContext* ctx) {
 
             for (const ReapedCqe& item : reaped) {
                 uint64_t raw_data = item.data;
-                if (raw_data == 0) continue;
+                if (raw_data == 0 || raw_data == LIBURING_UDATA_TIMEOUT) continue;
                 if (raw_data & 1ULL) {
                     ctx->direct_slots.Free(static_cast<int>(raw_data >> 1));
                     continue;
@@ -210,8 +237,8 @@ static void ProcessCompletions(RingContext* ctx) {
                         ctx->fault_injection.next_pair2_short_bytes = 0;
                         ctx->fault_injection.UpdateActive();
                     } else if (ctx->fault_injection.next_read_at_short_bytes > 0 &&
-                               ((req->is_linked_chain && req->op == OP_READ_AT && req->linked_stage_index == 1) ||
-                                (!req->is_linked_chain && (req->op == OP_READ_AT || req->op == OP_FH_READ_AT) && req->stage == STAGE_READ)) &&
+                               ((req->is_linked_chain && (req->op == OP_READ_AT || req->op == OP_READ_VIEW) && req->linked_stage_index == 1) ||
+                                (!req->is_linked_chain && (req->op == OP_READ_AT || req->op == OP_FH_READ_AT || req->op == OP_READ_VIEW || req->op == OP_FH_READ_VIEW_AT) && req->stage == STAGE_READ)) &&
                                res > ctx->fault_injection.next_read_at_short_bytes) {
                         res = ctx->fault_injection.next_read_at_short_bytes;
                         req->continue_short_read = true;

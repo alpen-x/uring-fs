@@ -94,7 +94,25 @@ export interface WriteHandleResult<T = NodeJS.ArrayBufferView | string> {
   buffer: T;
 }
 
+export class UringBufferLease {
+  private constructor();
+  readonly view: Uint8Array;
+  readonly buffer: Buffer;
+  readonly bytesRead: number;
+  readonly byteLength: number;
+  readonly zeroCopy: boolean;
+  readonly released: boolean;
+  release(): void;
+  [Symbol.dispose](): void;
+}
+
+export interface ReadViewOptions extends UringCommonOptions {
+  offset?: number;
+  length?: number;
+}
+
 export class UringFileHandle {
+  private constructor();
   readonly path: string;
   readonly fd: number;
   readonly directSlot: number;
@@ -130,6 +148,12 @@ export class UringFileHandle {
     length: number,
     options?: BufferEncoding | UringReadAtOptions | null
   ): Promise<Buffer | string>;
+
+  readViewAt(
+    offset: number,
+    length?: number,
+    options?: UringCommonOptions | null
+  ): Promise<UringBufferLease>;
 
   readBatchAt(
     ranges: BatchSliceRange[],
@@ -243,6 +267,7 @@ export interface UringWriteOptions extends UringCommonOptions {
   encoding?: BufferEncoding | null;
   mode?: number | string;
   flag?: string | number;
+  flags?: string | number;
   /**
    * When `true`, flushes all data to the underlying storage device via `io_uring_prep_fsync` before closing.
    */
@@ -290,7 +315,12 @@ export interface UringFsConfig {
    * Enables or disables kernel opcode restrictions (`IORING_REGISTER_RESTRICTIONS`, default: true unless `URING_FS_RESTRICTIONS=0`).
    */
   restrictions?: boolean;
+  fixedBuffers?: 'lazy' | 'eager' | 'disabled' | boolean;
+  fixedBufferSlots?: number;
+  fixedReadMaxBytes?: number;
 }
+
+export type ConfigureOptions = UringFsConfig;
 
 export interface RingStats {
   supported: boolean;
@@ -316,6 +346,13 @@ export interface RingStats {
   cqOverflows: number;
   cancelRequests: number;
   syscallsSavedByBatching: number;
+  shardPoolAttachedWq: boolean;
+  ftruncateSupported: boolean;
+  fixedBuffersMode: 'lazy' | 'eager' | 'disabled';
+  fixedBuffersRegistered: boolean;
+  fixedBufferSlots: number;
+  fixedBuffersInUse: number;
+  fixedReadMaxBytes: number;
 }
 
 export interface RingRestrictionProbe {
@@ -332,9 +369,17 @@ export interface RingStatus {
   queueDepth: number;
   cqSize: number;
   optimisticReadSize: number;
+  shardPoolAttachedWq: boolean;
+  ftruncateSupported: boolean;
+  fixedBuffersMode: 'lazy' | 'eager' | 'disabled';
+  fixedBuffersRegistered: boolean;
+  fixedBufferSlots: number;
+  fixedBuffersInUse: number;
+  fixedReadMaxBytes: number;
 }
 
 export class UringStats {
+  private constructor();
   readonly dev: number;
   readonly rdev: number;
   readonly size: number;
@@ -506,6 +551,7 @@ export interface UringReaddirOptions extends UringCommonOptions {
 }
 
 export class UringDirent<NameT extends string | Buffer = string> {
+  private constructor();
   readonly name: NameT;
   readonly parentPath: string;
   readonly path: string;
@@ -722,6 +768,11 @@ export function rm(path: PathLike, options?: UringRmOptions): Promise<void>;
 export function isUringSupported(): boolean;
 export function getActiveBackend(): 'io_uring' | 'worker' | 'custom' | 'fs' | 'none';
 export function getUnsupportedReason(): string | null;
+export function readView(
+  path: PathLike,
+  options?: ReadViewOptions | null
+): Promise<UringBufferLease>;
+
 export function getRingStats(): RingStats;
 export function probeRingRestriction(): RingRestrictionProbe;
 export function getRingStatus(): RingStatus;
@@ -731,6 +782,9 @@ export function configure(options?: UringFsConfig): {
   workerPoolSize: number;
   optimisticReadSize: number;
   restrictions: boolean;
+  fixedBuffers: 'lazy' | 'eager' | 'disabled';
+  fixedBufferSlots: number;
+  fixedReadMaxBytes: number;
 };
 export function setOptimisticReadSize(bytes: number): number;
 export function closeFallbackWorkers(): Promise<void>;
@@ -821,7 +875,7 @@ export function writeFileBeneath(
   relPath: string,
   data: string | NodeJS.ArrayBufferView,
   options?: BufferEncoding | (UringWriteOptions & { resolve?: number }) | null
-): Promise<number | void>;
+): Promise<void>;
 
 export function statBeneath(
   rootDirOrFh: PathLike | UringFileHandle,
@@ -895,6 +949,8 @@ export const COPYFILE_EXCL: number;
 declare const _default: {
   open: typeof open;
   UringFileHandle: typeof UringFileHandle;
+  UringBufferLease: typeof UringBufferLease;
+  readView: typeof readView;
   readBatchAt: typeof readBatchAt;
   readv: typeof readv;
   writev: typeof writev;

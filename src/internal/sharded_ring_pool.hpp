@@ -26,7 +26,8 @@ public:
         void* ctx_ptr,
         uv_async_cb complete_cb,
         bool restrictions_enabled,
-        bool require_restrictions
+        bool require_restrictions,
+        int attach_wq_fd = -1
     ) {
         if (!loop || !complete_cb) return false;
         async_handle_ = new uv_async_t();
@@ -44,6 +45,7 @@ public:
             stop_flag_.store(false, std::memory_order_release);
             reinit_restrictions_ = restrictions_enabled;
             require_restrictions_ = require_restrictions;
+            attach_wq_fd_ = attach_wq_fd;
             init_done_ = 0;
         }
 
@@ -70,6 +72,14 @@ public:
 
     inline bool IsReady() const {
         return ready_;
+    }
+
+    inline bool IsWqAttached() const {
+        if (!ready_) return false;
+        for (uint32_t s = 0; s < SHARD_COUNT; ++s) {
+            if (!workers_[s].wq_attached) return false;
+        }
+        return true;
     }
 
     inline bool HasActiveWork() const {
@@ -138,12 +148,13 @@ public:
         return out;
     }
 
-    inline bool ReinitRings(bool restrictions_enabled, bool require_restrictions) {
+    inline bool ReinitRings(bool restrictions_enabled, bool require_restrictions, int attach_wq_fd = -1) {
         if (!ready_) return false;
         std::unique_lock<std::mutex> lk(work_mtx_);
         if (stop_) return false;
         reinit_restrictions_ = restrictions_enabled;
         require_restrictions_ = require_restrictions;
+        attach_wq_fd_ = attach_wq_fd;
         reinit_done_ = 0;
         reinit_gen_++;
         for (uint32_t s = 0; s < SHARD_COUNT; ++s) {
@@ -216,6 +227,7 @@ private:
     bool stop_ = true;
     bool reinit_restrictions_ = true;
     bool require_restrictions_ = false;
+    int attach_wq_fd_ = -1;
     uint32_t init_done_ = 0;
     uint32_t reinit_done_ = 0;
     uint64_t reinit_gen_ = 0;
@@ -228,10 +240,11 @@ private:
             std::unique_lock<std::mutex> lk(work_mtx_);
             bool restr = reinit_restrictions_;
             bool req_restr = require_restrictions_;
+            int wq_fd = attach_wq_fd_;
             local_reinit_gen = reinit_gen_;
             lk.unlock();
 
-            w.InitRing(restr, req_restr);
+            w.InitRing(restr, req_restr, wq_fd);
 
             lk.lock();
             init_done_++;
@@ -245,6 +258,7 @@ private:
             bool do_reinit = false;
             bool next_restr = false;
             bool next_req_restr = false;
+            int next_wq_fd = -1;
             {
                 std::unique_lock<std::mutex> lk(work_mtx_);
                 cv_shards_[shard_id].wait(lk, [this, shard_id, local_reinit_gen]() {
@@ -257,6 +271,7 @@ private:
                     local_reinit_gen = reinit_gen_;
                     next_restr = reinit_restrictions_;
                     next_req_restr = require_restrictions_;
+                    next_wq_fd = attach_wq_fd_;
                     do_reinit = true;
                 } else {
                     job = shard_queues_[shard_id].front();
@@ -265,7 +280,7 @@ private:
             }
 
             if (do_reinit) {
-                w.InitRing(next_restr, next_req_restr);
+                w.InitRing(next_restr, next_req_restr, next_wq_fd);
                 std::lock_guard<std::mutex> lk(work_mtx_);
                 reinit_done_++;
                 if (reinit_done_ == SHARD_COUNT) {
@@ -275,24 +290,13 @@ private:
             }
 
             if (job) {
-                switch (job->kind) {
-                    case BATCH_JOB_WRITE:
-                        RunShardWrite(shard_id, w, job, stop_flag_);
-                        break;
-                    case BATCH_JOB_STATX:
-                        RunShardStatx(shard_id, w, job, stop_flag_);
-                        break;
-                    case BATCH_JOB_READDIR:
-                        RunShardReaddir(shard_id, w, job, stop_flag_);
-                        break;
-                    case BATCH_JOB_POSIX:
-                        RunShardPosix(shard_id, w, job, stop_flag_);
-                        break;
-                    case BATCH_JOB_READ:
-                    default:
-                        RunShardRead(shard_id, w, job, stop_flag_);
-                        break;
-                }
+                std::visit(Overloaded{
+                    [&](BatchWritePayload&)   { RunShardWrite(shard_id, w, job, stop_flag_); },
+                    [&](BatchStatxPayload&)   { RunShardStatx(shard_id, w, job, stop_flag_); },
+                    [&](BatchReaddirPayload&) { RunShardReaddir(shard_id, w, job, stop_flag_); },
+                    [&](BatchPosixPayload&)   { RunShardPosix(shard_id, w, job, stop_flag_); },
+                    [&](BatchReadPayload&)    { RunShardRead(shard_id, w, job, stop_flag_); },
+                }, job->payload);
                 if (job->pending_shards.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     {
                         std::lock_guard<std::mutex> lk(done_mtx_);
