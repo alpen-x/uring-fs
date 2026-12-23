@@ -99,6 +99,8 @@ static inline bool AbortShardRingAfterError(
     if (!drained) {
         w.ring_ok = false;
         w.direct_ok = false;
+        w.scratch = nullptr;
+        w.scratch_cap_bytes = 0;
     } else if (!stop_flag.load(std::memory_order_acquire)) {
         w.ExitRing();
     }

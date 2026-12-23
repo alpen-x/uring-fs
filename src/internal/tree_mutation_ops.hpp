@@ -111,7 +111,11 @@ static inline void RmRecursiveOnShard(
                 }
                 walk.early_done = true;
             } else {
-                walk.root_fd.fd = open(target.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+                int rfd = -1;
+                do {
+                    rfd = open(target.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+                } while (rfd < 0 && errno == EINTR);
+                walk.root_fd.fd = rfd;
                 if (walk.root_fd.fd < 0) {
                     int err = errno;
                     if (!(err == ENOENT && force)) {
@@ -207,6 +211,10 @@ static inline void RmRecursiveOnShard(
             for (const std::string& rel : walk.rm_subdirs) {
                 size_t slash = rel.rfind('/');
                 if (slash == std::string::npos) {
+                    if (cached_pfd.fd >= 0) {
+                        cached_pfd = ScopedFd();
+                        has_cached_parent = false;
+                    }
                     if (unlinkat(walk.root_fd.fd, rel.c_str(), AT_REMOVEDIR) < 0) {
                         if (!(force && errno == ENOENT)) {
                             job->job_errno = errno;
@@ -216,15 +224,18 @@ static inline void RmRecursiveOnShard(
                 } else {
                     std::string_view parent_rel(rel.data(), slash);
                     std::string base_name = rel.substr(slash + 1);
+                    int open_err = 0;
                     if (!has_cached_parent || parent_rel != cached_parent_rel) {
-                        cached_pfd = ScopedFd(OpenSubdirBeneathNoSymlinks(
-                            walk.root_fd.fd, std::string(parent_rel)));
+                        int raw_pfd = OpenSubdirBeneathNoSymlinks(
+                            walk.root_fd.fd, std::string(parent_rel));
+                        open_err = (raw_pfd < 0) ? errno : 0;
+                        cached_pfd = ScopedFd(raw_pfd);
                         cached_parent_rel.assign(parent_rel.data(), parent_rel.size());
                         has_cached_parent = true;
                     }
                     if (cached_pfd.fd < 0) {
-                        if (!(force && errno == ENOENT)) {
-                            job->job_errno = errno;
+                        if (!(force && open_err == ENOENT)) {
+                            job->job_errno = open_err != 0 ? open_err : EIO;
                             return;
                         }
                         has_cached_parent = false;

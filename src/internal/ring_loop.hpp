@@ -1,6 +1,7 @@
 #ifndef URING_FS_INTERNAL_RING_LOOP_HPP
 #define URING_FS_INTERNAL_RING_LOOP_HPP
 
+#include "napi_parse.hpp"
 #include "completions_stages.hpp"
 #include "shard_complete.hpp"
 
@@ -82,6 +83,10 @@ static inline void ResolveSuccessfulRequest(RingContext* ctx, IORequest* req) {
             leaseObj.Set("slot", Napi::Number::New(req->env, req->fixed_slot));
             leaseObj.Set("leaseId", Napi::Number::New(req->env, static_cast<double>(req->fixed_lease_id)));
             leaseObj.Set("bytesRead", Napi::Number::New(req->env, static_cast<double>(req->size)));
+            if (req->env.IsExceptionPending()) {
+                RejectWithPendingExceptionOrErrno(req, "read");
+                return;
+            }
             req->fixed_slot = -1;
             req->fixed_lease_id = 0;
             req->deferred.Resolve(leaseObj);
@@ -107,15 +112,41 @@ static inline void ResolveSuccessfulRequest(RingContext* ctx, IORequest* req) {
             Napi::Object handleObj = Napi::Object::New(req->env);
             handleObj.Set("fd", Napi::Number::New(req->env, req->fd));
             handleObj.Set("directSlot", Napi::Number::New(req->env, req->direct_slot));
+            if (req->env.IsExceptionPending()) {
+                if (req->direct_slot >= 0) {
+                    EnqueueAsyncCloseDirect(ctx, req->direct_slot);
+                    req->direct_slot = -1;
+                }
+                if (req->fd >= 0) {
+                    EnqueueAsyncClose(ctx, req->fd);
+                    req->fd = -1;
+                }
+                RejectWithPendingExceptionOrErrno(req, "open");
+                return;
+            }
             req->deferred.Resolve(handleObj);
+            return;
+        }
+        case OP_FH_READ: {
+            if (!CopyStagedReadToView(req)) {
+                req->deferred.Reject(CreateErrnoError(req->env, EINVAL, "read", req->path));
+                return;
+            }
+            req->deferred.Resolve(Napi::Number::New(req->env, static_cast<double>(req->size)));
+            return;
+        }
+        case OP_READV:
+        case OP_FH_READV: {
+            if (!CopyStagedReadvToViews(req)) {
+                req->deferred.Reject(CreateErrnoError(req->env, EINVAL, "readv", req->path));
+                return;
+            }
+            req->deferred.Resolve(Napi::Number::New(req->env, static_cast<double>(req->size)));
             return;
         }
         case OP_WRITE_FILE:
         case OP_WRITEV:
-        case OP_READV:
-        case OP_FH_READ:
         case OP_FH_WRITE:
-        case OP_FH_READV:
         case OP_FH_WRITEV:
             req->deferred.Resolve(Napi::Number::New(req->env, static_cast<double>(req->size)));
             return;
@@ -259,7 +290,7 @@ static void ProcessCompletions(RingContext* ctx) {
             ctx->stats.cq_overflows++;
             (void)io_uring_get_events(&ctx->ring);
         }
-        DrainPendingQueue(ctx);
+        DrainPendingQueue(ctx, &finished_requests);
         FlushSubmissions(ctx);
         if (io_uring_cq_ready(&ctx->ring) == 0 && RingNeedsTaskRun(&ctx->ring)) {
             (void)io_uring_get_events(&ctx->ring);

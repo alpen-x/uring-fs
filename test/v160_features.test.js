@@ -852,5 +852,153 @@ describe('v1.6.0 Features & Stage 1/2 Regressions', () => {
         code: 'ERR_METHOD_NOT_IMPLEMENTED',
       });
     });
+
+    it('Round-14/J7 P0/P1 regressions: SAB backing, mid-flight transfer(), O_NOFOLLOW beneath, RESOLVE_IN_ROOT fh.path, worker exact buffers', async () => {
+      const { isDetachedView } = require('../lib/validators');
+      const r14Dir = await fs.mkdtemp(path.join(tmpDir, 'r14-'));
+
+      // 1. SharedArrayBuffer lease backing + byteLength===0 after release + length:0 validation
+      if (uringFs.isUringSupported()) {
+        const lease = await uringFs.readView(sampleFile, { offset: 0, length: 64 });
+        if (lease.zeroCopy) {
+          assert.ok(lease.view.buffer instanceof SharedArrayBuffer);
+          assert.equal('transfer' in lease.view.buffer, false);
+        }
+        lease.release();
+        assert.equal(lease.byteLength, 0);
+      }
+      await assert.rejects(() => uringFs.readView(path.join(r14Dir, 'missing.bin'), { length: 0 }), { code: 'ENOENT' });
+      await assert.rejects(() => uringFs.readView(r14Dir, { length: 0 }), { code: 'EISDIR' });
+      uringFs.configure({ forceFallback: true });
+      try {
+        await assert.rejects(
+          () => uringFs.readView(sampleFile, { length: 0, strict: true }),
+          { code: 'ERR_URING_UNSUPPORTED' }
+        );
+      } finally {
+        uringFs.configure({ forceFallback: false });
+      }
+
+      // 2. isDetachedView on SharedArrayBuffer slice at non-zero offset with length 0
+      const sabSlice = new Uint8Array(new SharedArrayBuffer(16), 4, 0);
+      assert.equal(isDetachedView(sabSlice), false);
+
+      // 3. Mid-flight ArrayBuffer.prototype.transfer() safety on single-op I/O (native io_uring) + fh.writeAt validation
+      const wfTarget = path.join(r14Dir, 'transfer-wf.bin');
+      if (uringFs.isUringSupported()) {
+        const abWf = new ArrayBuffer(16);
+        new Uint8Array(abWf).fill(0x41);
+        const wfPromise = uringFs.writeFile(wfTarget, new Uint8Array(abWf));
+        abWf.transfer(0);
+        await wfPromise;
+        assert.deepEqual(await fs.readFile(wfTarget), Buffer.alloc(16, 0x41));
+
+        const wvTarget = path.join(r14Dir, 'transfer-wv.bin');
+        const abWv = new ArrayBuffer(12);
+        new Uint8Array(abWv).fill(0x42);
+        const wvPromise = uringFs.writev(wvTarget, [new Uint8Array(abWv)], 0);
+        abWv.transfer(0);
+        await wvPromise;
+        assert.deepEqual(await fs.readFile(wvTarget), Buffer.alloc(12, 0x42));
+
+        const abRv = new ArrayBuffer(12);
+        const rvPromise = uringFs.readv(wvTarget, [new Uint8Array(abRv)], 0);
+        abRv.transfer(0);
+        await assert.rejects(() => rvPromise, { code: 'EINVAL' });
+      } else {
+        await fs.writeFile(wfTarget, Buffer.alloc(16, 0x41));
+      }
+
+      const fhRw = await uringFs.open(wfTarget, 'r+');
+      try {
+        if (uringFs.isUringSupported()) {
+          const abFhW = new ArrayBuffer(8);
+          new Uint8Array(abFhW).fill(0x43);
+          const fhWPromise = fhRw.write(new Uint8Array(abFhW), 0, 8, 0);
+          abFhW.transfer(0);
+          await fhWPromise;
+          assert.deepEqual((await fs.readFile(wfTarget)).subarray(0, 8), Buffer.alloc(8, 0x43));
+
+          const abFhR = new ArrayBuffer(8);
+          const fhRPromise = fhRw.read(new Uint8Array(abFhR), 0, 8, 0);
+          abFhR.transfer(0);
+          await assert.rejects(() => fhRPromise, { code: 'EINVAL' });
+        }
+
+        await assert.rejects(() => fhRw.writeAt(Buffer.from('x'), -1), {
+          name: 'RangeError',
+          code: 'ERR_OUT_OF_RANGE',
+        });
+      } finally {
+        await fhRw.close();
+      }
+
+      // 4. writeFileBeneath O_NOFOLLOW across fs/worker & openBeneath RESOLVE_IN_ROOT fh.path clamping
+      const subDir = path.join(r14Dir, 'sub');
+      await fs.mkdir(subDir);
+      const realTarget = path.join(r14Dir, 'real.txt');
+      const symTarget = path.join(r14Dir, 'sym.txt');
+      await fs.writeFile(realTarget, 'orig');
+      await fs.symlink('real.txt', symTarget);
+      const { O_WRONLY, O_NOFOLLOW } = require('node:fs').constants;
+      for (const fb of ['fs', 'worker']) {
+        await assert.rejects(
+          () => uringFs.writeFileBeneath(r14Dir, 'sym.txt', 'overwrite', { flags: O_WRONLY | O_NOFOLLOW, fallback: fb }),
+          { code: 'ELOOP' }
+        );
+      }
+      assert.equal(await fs.readFile(realTarget, 'utf8'), 'orig');
+
+      const clampedFh = await uringFs.openBeneath(r14Dir, '../sub', 'r', 0o666, { resolve: uringFs.RESOLVE_IN_ROOT });
+      try {
+        assert.equal(clampedFh.path, subDir);
+      } finally {
+        await clampedFh.close();
+      }
+
+      // 5. CustomProvider without lstat fails closed; statFiles propagates ERR_METHOD_NOT_IMPLEMENTED and validates empty []
+      const noLstatProvider = {
+        readFile: (p) => fs.readFile(p),
+        writeFile: (p, d) => fs.writeFile(p, d),
+        stat: (p) => fs.stat(p),
+        unlink: (p) => fs.unlink(p),
+        mkdir: (p, o) => fs.mkdir(p, o),
+      };
+      await assert.rejects(
+        () => uringFs.readFileBeneath(r14Dir, 'sym.txt', { fallback: noLstatProvider }),
+        { code: 'ERR_METHOD_NOT_IMPLEMENTED' }
+      );
+      const noStatProvider = {
+        readFile: (p) => fs.readFile(p),
+        writeFile: (p, d) => fs.writeFile(p, d),
+        unlink: (p) => fs.unlink(p),
+        mkdir: (p, o) => fs.mkdir(p, o),
+      };
+      await assert.rejects(
+        () => uringFs.statFiles([realTarget], { throwOnError: false, fallback: noStatProvider }),
+        { code: 'ERR_METHOD_NOT_IMPLEMENTED' }
+      );
+      await assert.rejects(
+        () => uringFs.statFiles([], { beneath: r14Dir, resolve: 0x9999 }),
+        { code: 'EINVAL' }
+      );
+
+      // 6. writeFiles atomic + flags: 'w' + replacing existing symlink on fallback
+      await uringFs.writeFiles(
+        [{ path: 'sym.txt', data: 'replaced-atomic' }],
+        { beneath: r14Dir, atomic: true, flags: 'w', fallback: 'fs' }
+      );
+      assert.equal(await fs.readFile(path.join(r14Dir, 'sym.txt'), 'utf8'), 'replaced-atomic');
+      assert.equal((await fs.lstat(symTarget)).isSymbolicLink(), false);
+
+      // 7. Worker fallback exact-sized backing ArrayBuffer on readAt and Buffer elements on readv
+      const wRead = await uringFs.readAt(wfTarget, 0, 5, { fallback: 'worker' });
+      assert.equal(wRead.buffer.byteLength, 5);
+      const wRv = await uringFs.readv(wfTarget, [Buffer.alloc(4), Buffer.alloc(64)], 0, { fallback: 'worker' });
+      assert.equal(wRv.bytesRead, 16);
+      assert.ok(Buffer.isBuffer(wRv.buffers[0]));
+      assert.ok(Buffer.isBuffer(wRv.buffers[1]));
+      assert.equal(wRv.buffers[1].buffer.byteLength, wRv.buffers[1].byteLength);
+    });
   });
 });

@@ -138,6 +138,7 @@ struct IORequest {
 
     char* buffer = nullptr;
     size_t buffer_capacity = 0;
+    size_t target_view_offset = 0;
     const char* write_ptr = nullptr;
     std::string write_str_holder;
     Napi::ObjectReference write_buf_ref;
@@ -214,7 +215,10 @@ inline bool DrainRingForShutdown(struct io_uring* r, uint32_t in_flight, int tim
     }
     uint32_t expected = in_flight;
     if (sqe) {
-        unsigned cancel_flags = IORING_ASYNC_CANCEL_ANY;
+        unsigned cancel_flags = 0;
+#ifdef IORING_ASYNC_CANCEL_ANY
+        cancel_flags |= IORING_ASYNC_CANCEL_ANY;
+#endif
 #ifdef IORING_ASYNC_CANCEL_ALL
         cancel_flags |= IORING_ASYNC_CANCEL_ALL;
 #endif
@@ -227,6 +231,23 @@ inline bool DrainRingForShutdown(struct io_uring* r, uint32_t in_flight, int tim
         do {
             sret = io_uring_submit(r);
         } while (sret == -EINTR);
+        if (sret == -EBUSY) {
+            bool reaped_any = false;
+            struct io_uring_cqe* cqe = nullptr;
+            while (io_uring_peek_cqe(r, &cqe) == 0 && cqe != nullptr) {
+                reaped_any = true;
+                __u64 tag = io_uring_cqe_get_data64(cqe);
+                int32_t res = cqe->res;
+                io_uring_cqe_seen(r, cqe);
+                if (tag != SHUTDOWN_CANCEL_TAG && tag != LIBURING_UDATA_TIMEOUT) {
+                    on_cqe(static_cast<uint64_t>(tag), res);
+                }
+                if (expected > 0) expected--;
+                cqe = nullptr;
+            }
+            if (reaped_any) continue;
+            return false;
+        }
         if (sret <= 0) return false;
     }
 

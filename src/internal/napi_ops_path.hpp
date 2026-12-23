@@ -89,8 +89,11 @@ static Napi::Value ReadViewUring(const Napi::CallbackInfo& info) {
     if (!ParseSafeInt64Arg(env, info[1], "offset", &fileOffsetVal)) {
         return env.Null();
     }
-    int64_t lengthVal = info[2].As<Napi::Number>().Int64Value();
-    if (lengthVal < 0 || static_cast<uint64_t>(lengthVal) > FIXED_BUFFER_SLOT_SIZE) {
+    int64_t lengthVal = 0;
+    if (!ParseSafeInt64Arg(env, info[2], "length", &lengthVal)) {
+        return env.Null();
+    }
+    if (static_cast<uint64_t>(lengthVal) > FIXED_BUFFER_SLOT_SIZE) {
         Napi::RangeError::New(env, "The 'length' argument must be between 0 and 65536").ThrowAsJavaScriptException();
         return env.Null();
     }
@@ -281,7 +284,7 @@ static Napi::Value ReadvUring(const Napi::CallbackInfo& info) {
     int64_t position = (info.Length() >= 3 && info[2].IsNumber()) ? info[2].As<Napi::Number>().Int64Value() : -1;
     auto builder = IORequestBuilder::ForPath(GetContext(env), env, OP_READV, STAGE_OPEN, std::move(*filePath));
     builder.WithOpen(O_RDONLY).WithRange(position >= 0 ? static_cast<uint64_t>(position) : 0, 0);
-    if (!builder.BindIovecs(bufs)) return env.Undefined();
+    if (!builder.BindIovecs(bufs, false)) return env.Undefined();
     return builder.DispatchPath();
 }
 
@@ -307,7 +310,7 @@ static Napi::Value WritevUring(const Napi::CallbackInfo& info) {
 
     auto builder = IORequestBuilder::ForPath(GetContext(env), env, OP_WRITEV, STAGE_OPEN, std::move(*filePath));
     builder.WithOpen(openFlags, mode, flush).WithRange(off, 0);
-    if (!builder.BindIovecs(bufs)) return env.Undefined();
+    if (!builder.BindIovecs(bufs, true)) return env.Undefined();
     return builder.DispatchPath();
 }
 

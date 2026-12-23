@@ -118,7 +118,7 @@ static inline void RunShardWriteCore(
                 }
             } else if (cur_stage == 1) {
                 if (res < 0) {
-                    if (st.err == 0 && -res != ECANCELED) {
+                    if (st.err == 0 && (st.opened_ok || -res != ECANCELED)) {
                         st.err = -res;
                         st.err_sys = BatchSyscallId::Write;
                     }
@@ -126,7 +126,7 @@ static inline void RunShardWriteCore(
                     st.io_bytes = static_cast<size_t>(res);
                 }
             } else if (wp.flush_after_write && cur_stage == 2) {
-                if (res < 0 && st.err == 0 && -res != ECANCELED) {
+                if (res < 0 && st.err == 0 && (st.opened_ok || -res != ECANCELED)) {
                     st.err = -res;
                     st.err_sys = BatchSyscallId::Fsync;
                 }

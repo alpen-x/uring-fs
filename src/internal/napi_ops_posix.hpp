@@ -105,9 +105,9 @@ static Napi::Value FhTruncateUring(const Napi::CallbackInfo& info) {
     int32_t fd = info[0].As<Napi::Number>().Int32Value();
     int32_t slot = -1;
     int64_t len = 0;
-    if (info.Length() >= 3 && info[1].IsNumber() && info[2].IsNumber()) {
-        slot = info[1].As<Napi::Number>().Int32Value();
-        len = info[2].As<Napi::Number>().Int64Value();
+    if (info.Length() >= 3) {
+        slot = info[1].IsNumber() ? info[1].As<Napi::Number>().Int32Value() : -1;
+        len = info[2].IsNumber() ? info[2].As<Napi::Number>().Int64Value() : 0;
     } else if (info.Length() >= 2 && info[1].IsNumber()) {
         len = info[1].As<Napi::Number>().Int64Value();
     }

@@ -119,7 +119,14 @@ static inline void BatchStatDirEntriesOnRing(
         return;
     }
 
-    struct statx slot_stx[SHARD_MAX_CHAINS]{};
+    std::unique_ptr<struct statx[]> slot_stx(new (std::nothrow) struct statx[SHARD_MAX_CHAINS]{});
+    if (!slot_stx) {
+        for (size_t idx : need_stat) {
+            double* dst = rp.with_stat ? &stat_packed[idx * STAT_PACKED_STRIDE] : nullptr;
+            FinishDirEntryStatFallback(dfd, entries[idx], dst, rp.with_stat);
+        }
+        return;
+    }
     int flags = AT_SYMLINK_NOFOLLOW | AT_STATX_SYNC_AS_STAT;
     unsigned mask = STATX_BASIC_STATS | STATX_BTIME;
 
@@ -151,6 +158,7 @@ static inline void BatchStatDirEntriesOnRing(
             }
         },
         [&](size_t pos, int fatal_err) {
+            if (!w.ring_ok && slot_stx) (void)slot_stx.release();
             size_t rem_idx = need_stat[pos];
             if (rp.with_stat) {
                 PackStatErrorToDoubles(fatal_err, BatchSyscallId::Lstat, &stat_packed[rem_idx * STAT_PACKED_STRIDE]);

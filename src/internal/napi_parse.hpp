@@ -55,7 +55,7 @@
         return false;
     }
     double d = val.As<Napi::Number>().DoubleValue();
-    if (!std::isfinite(d) || std::trunc(d) != d || (require_non_neg && d < 0.0) || d > 9007199254740991.0) {
+    if (!std::isfinite(d) || std::trunc(d) != d || (require_non_neg && d < 0.0) || (!require_non_neg && d < -9007199254740991.0) || d > 9007199254740991.0) {
         Napi::RangeError::New(
             env,
             std::string("The '") + name + (require_non_neg ? "' argument must be a non-negative safe integer" : "' argument must be a safe integer")
@@ -134,7 +134,7 @@ static inline void ThrowDetachedViewError(Napi::Env env) {
     err.ThrowAsJavaScriptException();
 }
 
-static inline bool PopulateIovecs(Napi::Env env, const Napi::Array& bufs, IORequest* req) {
+static inline bool PopulateIovecs(Napi::Env env, const Napi::Array& bufs, IORequest* req, bool is_write) {
     uint32_t count = bufs.Length();
     if (count > IOV_MAX) {
         Napi::RangeError err = Napi::RangeError::New(env, "The number of buffers exceeds IOV_MAX (1024)");
@@ -143,8 +143,14 @@ static inline bool PopulateIovecs(Napi::Env env, const Napi::Array& bufs, IORequ
         err.ThrowAsJavaScriptException();
         return false;
     }
-    req->iovecs.reserve(count);
-    req->iovec_refs.reserve(count);
+    struct ExtractedView {
+        char* ptr;
+        size_t len;
+    };
+    std::vector<ExtractedView> views;
+    views.reserve(count);
+    if (!is_write) req->iovec_refs.reserve(count);
+    size_t total_len = 0;
     for (uint32_t i = 0; i < count; ++i) {
         Napi::Value item = bufs.Get(i);
         if (env.IsExceptionPending()) {
@@ -160,11 +166,42 @@ static inline bool PopulateIovecs(Napi::Env env, const Napi::Array& bufs, IORequ
             }
             return false;
         }
+        if (buf_len > SIZE_MAX - total_len) {
+            Napi::RangeError::New(env, "Total vectored I/O length overflows size_t").ThrowAsJavaScriptException();
+            return false;
+        }
+        total_len += buf_len;
+        views.push_back({ buf_ptr, buf_len });
+        if (!is_write) {
+            req->iovec_refs.push_back(Napi::Reference<Napi::Object>::New(item.As<Napi::Object>(), 1));
+        }
+    }
+    char* staging = nullptr;
+    if (total_len > 0) {
+        staging = static_cast<char*>(std::malloc(total_len));
+        if (!staging) {
+            Napi::Error err = Napi::Error::New(env, "Out of memory staging vectored I/O buffer");
+            err.Set("code", Napi::String::New(env, "ENOMEM"));
+            err.Set("errno", Napi::Number::New(env, -ENOMEM));
+            err.ThrowAsJavaScriptException();
+            return false;
+        }
+        req->buffer = staging;
+        req->buffer_capacity = total_len;
+        req->buffer_is_external = false;
+    }
+    req->iovecs.reserve(count);
+    size_t cursor = 0;
+    for (const auto& v : views) {
+        char* slice_ptr = (v.len > 0) ? (staging + cursor) : nullptr;
+        if (is_write && v.len > 0) {
+            std::memcpy(slice_ptr, v.ptr, v.len);
+        }
         struct iovec iov;
-        iov.iov_base = buf_ptr;
-        iov.iov_len = buf_len;
+        iov.iov_base = slice_ptr;
+        iov.iov_len = v.len;
         req->iovecs.push_back(iov);
-        req->iovec_refs.push_back(Napi::Reference<Napi::Object>::New(item.As<Napi::Object>(), 1));
+        cursor += v.len;
     }
     return true;
 }
@@ -194,6 +231,45 @@ static inline bool PopulateIovecs(Napi::Env env, const Napi::Array& bufs, IORequ
         job->items[i].target_shard = (n > 0)
             ? static_cast<uint32_t>((static_cast<uint64_t>(i) * SHARD_COUNT) / n)
             : 0U;
+    }
+    return true;
+}
+
+static inline bool CopyStagedReadToView(IORequest* req) {
+    char* dst_ptr = nullptr;
+    size_t dst_len = 0;
+    if (!ExtractArrayBufferView(req->write_buf_ref.Value(), &dst_ptr, &dst_len) ||
+        req->target_view_offset > dst_len ||
+        req->size > dst_len - req->target_view_offset) {
+        return false;
+    }
+    if (req->size > 0 && req->buffer != nullptr) {
+        std::memcpy(dst_ptr + req->target_view_offset, req->buffer, req->size);
+    }
+    return true;
+}
+
+static inline bool CopyStagedReadvToViews(IORequest* req) {
+    for (size_t i = 0; i < req->iovec_refs.size(); ++i) {
+        char* dst_ptr = nullptr;
+        size_t dst_len = 0;
+        if (!ExtractArrayBufferView(req->iovec_refs[i].Value(), &dst_ptr, &dst_len) ||
+            dst_len < req->iovecs[i].iov_len) {
+            return false;
+        }
+    }
+    size_t remaining = req->size;
+    size_t cursor = 0;
+    for (size_t i = 0; i < req->iovec_refs.size() && remaining > 0; ++i) {
+        size_t to_copy = std::min(remaining, req->iovecs[i].iov_len);
+        if (to_copy > 0 && req->buffer != nullptr) {
+            char* dst_ptr = nullptr;
+            size_t dst_len = 0;
+            (void)ExtractArrayBufferView(req->iovec_refs[i].Value(), &dst_ptr, &dst_len);
+            std::memcpy(dst_ptr, req->buffer + cursor, to_copy);
+            cursor += to_copy;
+            remaining -= to_copy;
+        }
     }
     return true;
 }

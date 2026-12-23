@@ -93,24 +93,54 @@ static inline Napi::Value SubmitFhRw(
         }
         return env.Null();
     }
-    int64_t rawOffset = info[3].As<Napi::Number>().Int64Value();
-    int64_t rawLen = info[4].As<Napi::Number>().Int64Value();
-    if (rawOffset < 0 || rawLen < 0 ||
-        static_cast<size_t>(rawOffset) > targetBufLen ||
+    int64_t rawOffset = 0;
+    int64_t rawLen = 0;
+    if (!ParseSafeInt64Arg(env, info[3], "offset", &rawOffset) ||
+        !ParseSafeInt64Arg(env, info[4], "length", &rawLen)) {
+        return env.Null();
+    }
+    if (static_cast<size_t>(rawOffset) > targetBufLen ||
         static_cast<size_t>(rawLen) > targetBufLen - static_cast<size_t>(rawOffset)) {
         Napi::RangeError::New(env, range_err_msg).ThrowAsJavaScriptException();
         return env.Null();
     }
     HandleTarget target;
     ParseHandleTarget(info, 5, "", &target);
-    int64_t position = (info.Length() >= 6 && info[5].IsNumber()) ? info[5].As<Napi::Number>().Int64Value() : -1;
+    int64_t position = -1;
+    if (info.Length() >= 6 && info[5].IsNumber()) {
+        if (!ParseSafeInt64Arg(env, info[5], "position", &position, false)) {
+            return env.Null();
+        }
+    }
     uint64_t file_off = (position >= 0) ? static_cast<uint64_t>(position) : static_cast<uint64_t>(-1);
+    size_t io_len = static_cast<size_t>(rawLen);
+    char* staged = nullptr;
+    if (io_len > 0) {
+        staged = static_cast<char*>(std::malloc(io_len));
+        if (!staged) {
+            Napi::Error err = Napi::Error::New(env, "Out of memory staging handle I/O buffer");
+            err.Set("code", Napi::String::New(env, "ENOMEM"));
+            err.Set("errno", Napi::Number::New(env, -ENOMEM));
+            err.ThrowAsJavaScriptException();
+            return env.Null();
+        }
+        if (op == OP_FH_WRITE) {
+            std::memcpy(staged, targetData + static_cast<size_t>(rawOffset), io_len);
+        }
+    }
 
     auto builder = BuildHandle(GetContext(env), env, op, stage, target);
-    builder.WithRange(file_off, static_cast<size_t>(rawLen))
-        .WithOpen(open_flags, 0666)
-        .WithExternalBuffer(targetData + static_cast<size_t>(rawOffset), static_cast<size_t>(rawLen), op == OP_FH_WRITE);
-    builder.Get()->write_buf_ref.Reset(info[2].As<Napi::Object>(), 1);
+    builder.WithRange(file_off, io_len).WithOpen(open_flags, 0666);
+    IORequest* req = builder.Get();
+    req->buffer = staged;
+    req->buffer_capacity = io_len;
+    req->buffer_is_external = false;
+    if (op == OP_FH_WRITE) {
+        req->write_ptr = (io_len > 0) ? staged : "";
+    } else {
+        req->target_view_offset = static_cast<size_t>(rawOffset);
+        req->write_buf_ref.Reset(info[2].As<Napi::Object>(), 1);
+    }
     return builder.DispatchHandle();
 }
 
@@ -166,9 +196,13 @@ static Napi::Value FhReadViewAtUring(const Napi::CallbackInfo& info) {
     }
     HandleTarget target;
     if (!ParseHandleTarget(info, 4, err_msg, &target)) return env.Null();
-    int64_t offset = info[2].As<Napi::Number>().Int64Value();
-    int64_t length = info[3].As<Napi::Number>().Int64Value();
-    if (offset < 0 || length < 0 || static_cast<uint64_t>(length) > FIXED_BUFFER_SLOT_SIZE) {
+    int64_t offset = 0;
+    int64_t length = 0;
+    if (!ParseSafeInt64Arg(env, info[2], "offset", &offset) ||
+        !ParseSafeInt64Arg(env, info[3], "length", &length)) {
+        return env.Null();
+    }
+    if (static_cast<uint64_t>(length) > FIXED_BUFFER_SLOT_SIZE) {
         Napi::RangeError::New(env, "offset must be >= 0 and length must be between 0 and 65536").ThrowAsJavaScriptException();
         return env.Null();
     }
@@ -215,7 +249,7 @@ static inline Napi::Value SubmitHandleVectoredOp(
 
     auto builder = BuildHandle(GetContext(env), env, op, stage, target);
     builder.WithOpen(open_flags, 0666).WithRange(off, 0);
-    if (!builder.BindIovecs(bufs)) return env.Undefined();
+    if (!builder.BindIovecs(bufs, op == OP_FH_WRITEV)) return env.Undefined();
     return builder.DispatchHandle();
 }
 

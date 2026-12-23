@@ -2,8 +2,8 @@
 #define URING_FS_INTERNAL_IO_REQUEST_BUILDER_HPP
 
 #include <memory>
-#include "ring_loop.hpp"
 #include "napi_parse.hpp"
+#include "ring_loop.hpp"
 
 static inline Napi::Value EnqueueRequestOnMainRing(RingContext* ctx, IORequest* req) {
     Napi::Promise promise = req->deferred.Promise();
@@ -57,7 +57,7 @@ public:
         b.req_->dir_fd = dir_fd;
         b.req_->dir_path = std::move(dir_path);
         b.req_->use_openat2 = true;
-        b.req_->resolve_flags = resolve_flags;
+        b.req_->resolve_flags = EnforceResolveConfinement(resolve_flags);
         return b;
     }
 
@@ -181,14 +181,29 @@ public:
             ThrowDetachedViewError(req_->env);
             return false;
         }
-        req_->write_ptr = view_ptr;
+        if (view_len > 0) {
+            char* staged = static_cast<char*>(std::malloc(view_len));
+            if (!staged) {
+                Napi::Error err = Napi::Error::New(req_->env, "Out of memory staging write buffer");
+                err.Set("code", Napi::String::New(req_->env, "ENOMEM"));
+                err.Set("errno", Napi::Number::New(req_->env, -ENOMEM));
+                err.ThrowAsJavaScriptException();
+                return false;
+            }
+            std::memcpy(staged, view_ptr, view_len);
+            req_->buffer = staged;
+            req_->buffer_capacity = view_len;
+            req_->buffer_is_external = false;
+            req_->write_ptr = staged;
+        } else {
+            req_->write_ptr = "";
+        }
         req_->size = view_len;
-        req_->write_buf_ref = Napi::Persistent(data_val.As<Napi::Object>());
         return true;
     }
 
-    bool BindIovecs(const Napi::Array& bufs_arr) {
-        return PopulateIovecs(req_->env, bufs_arr, req_.get());
+    bool BindIovecs(const Napi::Array& bufs_arr, bool is_write) {
+        return PopulateIovecs(req_->env, bufs_arr, req_.get(), is_write);
     }
 
     IORequest* Get() noexcept { return req_.get(); }

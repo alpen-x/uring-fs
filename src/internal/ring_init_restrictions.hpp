@@ -4,7 +4,7 @@
 #include "uring_compat.hpp"
 
 static constexpr uint8_t ALLOWED_URING_FS_OPCODES_ALL[] = {
-    // [0..18] Linux 5.10 core prefix (COUNT_510 = 19)
+    // [0..16] Linux 5.10 core prefix (COUNT_510 = 17)
     IORING_OP_NOP,
     IORING_OP_READV,
     IORING_OP_WRITEV,
@@ -22,6 +22,7 @@ static constexpr uint8_t ALLOWED_URING_FS_OPCODES_ALL[] = {
     IORING_OP_FADVISE,
     IORING_OP_OPENAT2,
     IORING_OP_SPLICE,
+    // [17..18] Linux 5.11 additions (COUNT_511 = 19)
     IORING_OP_RENAMEAT,
     IORING_OP_UNLINKAT,
     // [19..21] Linux 5.15 additions (COUNT_515 = 22)
@@ -32,7 +33,8 @@ static constexpr uint8_t ALLOWED_URING_FS_OPCODES_ALL[] = {
     IORING_OP_FTRUNCATE,
 };
 
-static constexpr uint32_t ALLOWED_URING_FS_OPCODES_COUNT_510 = 19U;
+static constexpr uint32_t ALLOWED_URING_FS_OPCODES_COUNT_510 = 17U;
+static constexpr uint32_t ALLOWED_URING_FS_OPCODES_COUNT_511 = 19U;
 static constexpr uint32_t ALLOWED_URING_FS_OPCODES_COUNT_515 = 22U;
 static constexpr uint32_t ALLOWED_URING_FS_OPCODES_COUNT_69 = 23U;
 static_assert(
@@ -101,7 +103,6 @@ inline int ApplyRingRestrictions(struct io_uring* r, uint32_t* out_allowed_count
         IORING_REGISTER_BUFFERS_UPDATE,
         IORING_UNREGISTER_BUFFERS,
         IORING_REGISTER_PROBE,
-        IORING_REGISTER_SYNC_CANCEL,
     };
     static constexpr uint8_t CORE_REGISTER_OPS[] = {
         IORING_REGISTER_ENABLE_RINGS,
@@ -146,6 +147,7 @@ inline int ApplyRingRestrictions(struct io_uring* r, uint32_t* out_allowed_count
         { ALLOWED_URING_FS_OPCODES_COUNT_69, MODERN_REGISTER_OPS, sizeof(MODERN_REGISTER_OPS) / sizeof(MODERN_REGISTER_OPS[0]) },
         { ALLOWED_URING_FS_OPCODES_COUNT_515, MODERN_REGISTER_OPS, sizeof(MODERN_REGISTER_OPS) / sizeof(MODERN_REGISTER_OPS[0]) },
         { ALLOWED_URING_FS_OPCODES_COUNT_515, CORE_REGISTER_OPS, sizeof(CORE_REGISTER_OPS) / sizeof(CORE_REGISTER_OPS[0]) },
+        { ALLOWED_URING_FS_OPCODES_COUNT_511, CORE_REGISTER_OPS, sizeof(CORE_REGISTER_OPS) / sizeof(CORE_REGISTER_OPS[0]) },
         { ALLOWED_URING_FS_OPCODES_COUNT_510, CORE_REGISTER_OPS, sizeof(CORE_REGISTER_OPS) / sizeof(CORE_REGISTER_OPS[0]) },
     };
 
@@ -209,14 +211,14 @@ inline void ProbeDisallowedOpcodeIdle(struct io_uring* r, bool* out_restricted, 
         if (out_errno) *out_errno = -ENOSYS;
         return;
     }
-    static constexpr uint8_t PROBE_OP_SOCKET = 45;
+    static constexpr uint8_t PROBE_OP_CONNECT = 16; // IORING_OP_CONNECT (Linux 5.5+)
     struct io_uring_sqe* sqe = io_uring_get_sqe(r);
     if (!sqe) {
         if (out_restricted) *out_restricted = false;
         if (out_errno) *out_errno = -EAGAIN;
         return;
     }
-    io_uring_prep_rw(PROBE_OP_SOCKET, sqe, AF_UNSPEC, nullptr, static_cast<unsigned>(0), static_cast<__u64>(SOCK_STREAM));
+    io_uring_prep_rw(PROBE_OP_CONNECT, sqe, -1, nullptr, 0U, 0ULL);
     io_uring_sqe_set_data64(sqe, 0ULL);
 
     int sub_ret;

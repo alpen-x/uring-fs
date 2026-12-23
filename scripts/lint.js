@@ -55,22 +55,23 @@ async function main() {
       }
     }
 
-    // C. Disallowed constructs in production modules (index.js & lib/*.js)
-    if (rel === 'index.js' || rel.startsWith('lib/')) {
+    // C. Disallowed constructs in production modules (index.js, index.mjs & lib/*.js)
+    const normRel = rel.replace(/\\/g, '/');
+    if (normRel === 'index.js' || normRel === 'index.mjs' || normRel.startsWith('lib/')) {
       if (/\beval\s*\(/.test(src) || /\beval\s*:\s*true\b/.test(src)) {
-        fail(`${rel} contains forbidden eval usage`);
+        fail(`${normRel} contains forbidden eval usage`);
       }
       if (/\bdebugger\b/.test(src)) {
-        fail(`${rel} contains forbidden debugger statement`);
+        fail(`${normRel} contains forbidden debugger statement`);
       }
       if (/\bconsole\.(log|debug|dir)\s*\(/.test(src)) {
-        fail(`${rel} contains forbidden console.log/debug in production module`);
+        fail(`${normRel} contains forbidden console.log/debug in production module`);
       }
     }
 
     // D. Check for Node 22/24 DEP0190 spawnSync(cmd, args, { shell: true }) pattern
-    if (rel.startsWith('scripts/') && /spawnSync\([^)]+,\s*\[[^\]]+\],\s*\{[^}]*\bshell\s*:\s*true\b/.test(src)) {
-      fail(`${rel} uses unconditional shell: true with spawnSync args array (DEP0190)`);
+    if (normRel.startsWith('scripts/') && /spawnSync\([^)]+,\s*\[[^\]]+\],\s*\{[^}]*\bshell\s*:\s*true\b/.test(src)) {
+      fail(`${normRel} uses unconditional shell: true with spawnSync args array (DEP0190)`);
     }
   }
 
@@ -83,12 +84,22 @@ async function main() {
     uringFs.readFile(dtsPath, 'utf8'),
   ]);
 
+  const { pathToFileURL } = require('node:url');
+  const esmMod = await import(pathToFileURL(mjsPath).href);
+  const cjsSet = new Set(cjsExports);
+  const esmExports = Object.keys(esmMod).filter((k) => k !== 'default');
+  const esmSet = new Set(esmExports);
   for (const sym of cjsExports) {
-    if (!new RegExp(`\\b${sym}\\b`).test(mjsSrc)) {
+    if (!esmSet.has(sym)) {
       fail(`Symbol "${sym}" exported in index.js is missing from index.mjs`);
     }
     if (!new RegExp(`\\b${sym}\\b`).test(dtsSrc)) {
       fail(`Symbol "${sym}" exported in index.js is missing from index.d.ts`);
+    }
+  }
+  for (const sym of esmExports) {
+    if (!cjsSet.has(sym)) {
+      fail(`Extra symbol "${sym}" exported in index.mjs is missing from index.js`);
     }
   }
 

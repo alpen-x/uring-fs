@@ -24,7 +24,13 @@ struct FixedBufferArena {
     size_t slot_count = 0;
     size_t in_use = 0;
     char* base_ptr = nullptr;
-    Napi::Reference<Napi::ArrayBuffer> ab_ref;
+    Napi::ObjectReference ab_ref;
+
+    FixedBufferArena() = default;
+    FixedBufferArena(const FixedBufferArena&) = delete;
+    FixedBufferArena& operator=(const FixedBufferArena&) = delete;
+    FixedBufferArena(FixedBufferArena&&) = delete;
+    FixedBufferArena& operator=(FixedBufferArena&&) = delete;
 
     int free_stack[MAX_FIXED_BUFFER_SLOTS] = {};
     size_t free_top = 0;
@@ -73,13 +79,43 @@ struct FixedBufferArena {
 
             Napi::Env napi_env_obj(env);
             Napi::HandleScope scope(napi_env_obj);
-            Napi::ArrayBuffer ab = Napi::ArrayBuffer::New(napi_env_obj, count * FIXED_BUFFER_SLOT_SIZE);
-            if (napi_env_obj.IsExceptionPending()) {
-                (void)napi_env_obj.GetAndClearPendingException();
+            Napi::Value sab_ctor_val = napi_env_obj.Global().Get("SharedArrayBuffer");
+            if (napi_env_obj.IsExceptionPending() || !sab_ctor_val.IsFunction()) {
+                if (napi_env_obj.IsExceptionPending()) (void)napi_env_obj.GetAndClearPendingException();
+                last_register_errno = -ENOMEM;
+                break;
+            }
+            Napi::Value sab_val = sab_ctor_val.As<Napi::Function>().New({
+                Napi::Number::New(napi_env_obj, static_cast<double>(count * FIXED_BUFFER_SLOT_SIZE))
+            });
+            if (napi_env_obj.IsExceptionPending() || !sab_val.IsObject()) {
+                if (napi_env_obj.IsExceptionPending()) (void)napi_env_obj.GetAndClearPendingException();
                 last_register_errno = -ENOMEM;
                 continue;
             }
-            char* ptr = static_cast<char*>(ab.Data());
+            Napi::Value u8_ctor_val = napi_env_obj.Global().Get("Uint8Array");
+            if (napi_env_obj.IsExceptionPending() || !u8_ctor_val.IsFunction()) {
+                if (napi_env_obj.IsExceptionPending()) (void)napi_env_obj.GetAndClearPendingException();
+                last_register_errno = -ENOMEM;
+                break;
+            }
+            Napi::Value u8_val = u8_ctor_val.As<Napi::Function>().New({ sab_val });
+            if (napi_env_obj.IsExceptionPending() || !u8_val.IsTypedArray()) {
+                if (napi_env_obj.IsExceptionPending()) (void)napi_env_obj.GetAndClearPendingException();
+                last_register_errno = -ENOMEM;
+                continue;
+            }
+            napi_typedarray_type ta_type = napi_uint8_array;
+            size_t ta_len = 0;
+            void* raw_data = nullptr;
+            napi_value raw_ab = nullptr;
+            size_t byte_off = 0;
+            napi_status ta_st = napi_get_typedarray_info(
+                env, u8_val, &ta_type, &ta_len, &raw_data, &raw_ab, &byte_off
+            );
+            char* ptr = (ta_st == napi_ok && ta_len == count * FIXED_BUFFER_SLOT_SIZE)
+                ? static_cast<char*>(raw_data)
+                : nullptr;
             if (!ptr) {
                 last_register_errno = -ENOMEM;
                 continue;
@@ -93,7 +129,7 @@ struct FixedBufferArena {
 
             int ret = io_uring_register_buffers(ring, iovs, static_cast<unsigned>(count));
             if (ret == 0) {
-                ab_ref = Napi::Persistent(ab);
+                ab_ref = Napi::Persistent(sab_val.As<Napi::Object>());
                 base_ptr = ptr;
                 slot_count = count;
                 registered = true;
@@ -167,8 +203,8 @@ struct FixedBufferArena {
         }
         if (registered && ring != nullptr) {
             (void)io_uring_unregister_buffers(ring);
-            registered = false;
         }
+        registered = false;
         pending_unregister = false;
         base_ptr = nullptr;
         slot_count = 0;

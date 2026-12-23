@@ -179,14 +179,15 @@ static Napi::Value ConfigureFixedBuffers(const Napi::CallbackInfo& info) {
         }
     }
     if (info.Length() >= 2 && info[1].IsNumber()) {
-        int64_t sc = info[1].As<Napi::Number>().Int64Value();
+        int64_t sc = 0;
+        if (!ParseSafeInt64Arg(env, info[1], "fixedBufferSlots", &sc)) return env.Null();
         if (sc < 4) sc = 4;
         if (sc > static_cast<int64_t>(MAX_FIXED_BUFFER_SLOTS)) sc = static_cast<int64_t>(MAX_FIXED_BUFFER_SLOTS);
         ctx->fixed_buffers.requested_slots = static_cast<size_t>(sc);
     }
     if (info.Length() >= 3 && info[2].IsNumber()) {
-        int64_t mb = info[2].As<Napi::Number>().Int64Value();
-        if (mb < 0) mb = 0;
+        int64_t mb = 0;
+        if (!ParseSafeInt64Arg(env, info[2], "fixedReadMaxBytes", &mb)) return env.Null();
         if (mb > static_cast<int64_t>(FIXED_BUFFER_SLOT_SIZE)) mb = static_cast<int64_t>(FIXED_BUFFER_SLOT_SIZE);
         ctx->fixed_buffers.fixed_read_max_bytes = static_cast<size_t>(mb);
     }

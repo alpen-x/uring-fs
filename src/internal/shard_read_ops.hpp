@@ -79,7 +79,7 @@ static inline void RunShardRead(
                 }
             } else {
                 if (res < 0) {
-                    if (st.err == 0 && -res != ECANCELED) {
+                    if (st.err == 0 && (st.opened_ok || -res != ECANCELED)) {
                         st.err = -res;
                         st.err_sys = BatchSyscallId::Read;
                     }

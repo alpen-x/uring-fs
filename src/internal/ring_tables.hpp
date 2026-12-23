@@ -60,7 +60,7 @@ struct DirectSlotTable {
     }
 
     inline void UnregisterAndFree(struct io_uring* r, int slot) noexcept {
-        if (slot < 0 || slot >= DIRECT_FD_TABLE_SIZE) return;
+        if (slot < 0 || slot >= DIRECT_FD_TABLE_SIZE || !allocated[slot]) return;
         if (r != nullptr && supported) {
             int empty_fd = -1;
             io_uring_register_files_update(r, static_cast<unsigned>(slot), &empty_fd, 1);

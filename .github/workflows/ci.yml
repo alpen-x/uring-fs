@@ -42,7 +42,7 @@ jobs:
           node-version: ${{ matrix.node-version }}
 
       - name: Install dependencies and build native addon
-        run: npm install
+        run: npm ci
 
       - name: Run static linter & C++ -Werror check
         run: npm run lint
@@ -52,6 +52,9 @@ jobs:
 
       - name: Run test suite with coverage gate
         run: npm run test:coverage
+
+      - name: Run fallback test suite
+        run: npm run test:fallback
 
   fallback-stub:
     name: Fallback Stub (${{ matrix.os }}, Node 24.x)
@@ -78,7 +81,7 @@ jobs:
           node-version: '24.x'
 
       - name: Install dependencies and build stub addon
-        run: npm install
+        run: npm ci
 
       - name: Run static linter
         run: npm run lint

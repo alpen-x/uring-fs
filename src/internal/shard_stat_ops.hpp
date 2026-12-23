@@ -52,8 +52,14 @@ static inline void RunShardStatxOpenat2(
         size_t wave = total - base;
         if (wave > SHARD_MAX_CHAINS) wave = SHARD_MAX_CHAINS;
 
-        struct open_how slot_how[SHARD_MAX_CHAINS]{};
-        struct statx slot_stx[SHARD_MAX_CHAINS]{};
+        std::unique_ptr<struct open_how[]> slot_how(new (std::nothrow) struct open_how[SHARD_MAX_CHAINS]{});
+        std::unique_ptr<struct statx[]> slot_stx(new (std::nothrow) struct statx[SHARD_MAX_CHAINS]{});
+        if (!slot_how || !slot_stx) {
+            for (size_t k = 0; k < wave; ++k) {
+                FinishStatxFallback(job, job->items[my_indices[base + k]], &sp.stat_packed[my_indices[base + k] * STAT_PACKED_STRIDE]);
+            }
+            continue;
+        }
         int opened_fds[SHARD_MAX_CHAINS];
         bool open_failed_sync[SHARD_MAX_CHAINS]{};
         size_t open_expected = 0;
@@ -86,9 +92,13 @@ static inline void RunShardStatxOpenat2(
                 if (stop_flag.load(std::memory_order_acquire)) break;
             }
             if (sret < 0) {
-                (void)AbortShardRingAfterError(w, rem, stop_flag, [](uint64_t, int32_t res) {
+                bool drained = AbortShardRingAfterError(w, rem, stop_flag, [](uint64_t, int32_t res) {
                     if (res >= 0) ::close(res);
                 });
+                if (!drained) {
+                    (void)slot_how.release();
+                    (void)slot_stx.release();
+                }
                 int fatal_err = (sret == -EINTR) ? ECANCELED : -sret;
                 for (size_t k = 0; k < wave; ++k) {
                     if (opened_fds[k] >= 0) {
@@ -169,6 +179,10 @@ static inline void RunShardStatxOpenat2(
                         if (k < wave) opened_fds[k] = -1;
                     }
                 });
+                if (!drained) {
+                    (void)slot_how.release();
+                    (void)slot_stx.release();
+                }
                 int fatal_err = (sret == -EINTR) ? ECANCELED : -sret;
                 for (size_t k = 0; k < wave; ++k) {
                     if (drained && opened_fds[k] >= 0) {
@@ -260,7 +274,13 @@ static inline void RunShardStatx(
         }
     }
 
-    struct statx slot_stx[SHARD_MAX_CHAINS]{};
+    std::unique_ptr<struct statx[]> slot_stx(new (std::nothrow) struct statx[SHARD_MAX_CHAINS]{});
+    if (!slot_stx) {
+        for (size_t idx : my_indices) {
+            FinishStatxFallback(job, job->items[idx], &sp.stat_packed[idx * STAT_PACKED_STRIDE]);
+        }
+        return;
+    }
     int flags = AT_STATX_SYNC_AS_STAT | (sp.is_lstat ? AT_SYMLINK_NOFOLLOW : 0);
     unsigned mask = STATX_BASIC_STATS | STATX_BTIME;
     BatchSyscallId sys_id = sp.is_lstat ? BatchSyscallId::Lstat : BatchSyscallId::Stat;
@@ -292,6 +312,7 @@ static inline void RunShardStatx(
             }
         },
         [&](size_t pos, int fatal_err) {
+            if (!w.ring_ok && slot_stx) (void)slot_stx.release();
             size_t rem_idx = my_indices[pos];
             PackStatErrorToDoubles(fatal_err, sys_id, &sp.stat_packed[rem_idx * STAT_PACKED_STRIDE]);
         }

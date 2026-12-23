@@ -214,7 +214,7 @@ static void OnPollReadable(uv_poll_t* handle, int status, int events);
 static void OnPrepareFlush(uv_prepare_t* handle);
 static void OnCheckFlush(uv_check_t* handle);
 static void ScheduleStage(IORequest* req);
-static void DrainPendingQueue(RingContext* ctx);
+static void DrainPendingQueue(RingContext* ctx, std::vector<IORequest*>* deferred_rejects = nullptr);
 
 static inline int InitRingWithRestrictionsAndBestFlags(RingContext* ctx, unsigned depth) {
     ctx->ring_restrictions_supported = false;

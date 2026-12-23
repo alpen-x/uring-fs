@@ -113,7 +113,7 @@ static inline void HandleLinkedWriteFile(
                 : STAGE_WRITE;
             ScheduleStage(req);
         } else {
-            req->open_flags = O_WRONLY | (req->open_flags & (O_APPEND | O_SYNC | O_DSYNC));
+            req->open_flags &= ~(O_CREAT | O_EXCL | O_TRUNC);
             int next_slot = req->ctx->direct_slots.supported ? req->ctx->direct_slots.Allocate(false) : -1;
             if (next_slot >= 0) {
                 req->ctx->direct_slots.Free(req->direct_slot);

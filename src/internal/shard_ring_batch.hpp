@@ -186,8 +186,9 @@ static inline void RunShardLinkedChainBatch(
         io_uring_for_each_cqe(&w.ring, head, cqe) {
             count++;
             (*out_cqes)++;
-            uint32_t slot = static_cast<uint32_t>(io_uring_cqe_get_data64(cqe));
-            if (URING_UNLIKELY(slot >= max_chains)) continue;
+            uint64_t raw_slot = io_uring_cqe_get_data64(cqe);
+            if (URING_UNLIKELY(raw_slot >= max_chains || !slots[raw_slot].active)) continue;
+            uint32_t slot = static_cast<uint32_t>(raw_slot);
             ShardChainSlot& st = slots[slot];
             int cur_stage = st.stage++;
             if (static_cast<uint32_t>(cur_stage) + 1U < chain_len) {

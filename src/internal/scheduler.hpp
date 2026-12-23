@@ -19,17 +19,27 @@ static bool TryScheduleSingleSqe(RingContext* ctx, IORequest* req) {
     return true;
 }
 
-static inline void RejectFatalOom(IORequest* req) {
+static inline void RejectFatalOom(IORequest* req, bool use_callback_scope = true) {
     RingContext* ctx = req->ctx;
     Napi::HandleScope scope(req->env);
-    Napi::CallbackScope cb_scope(req->env, ctx->async_context);
-    req->deferred.Reject(CreateErrnoError(
-        req->env,
-        req->saved_errno ? req->saved_errno : ENOMEM,
-        req->failed_syscall ? req->failed_syscall : "read",
-        req->path,
-        req->dest_path
-    ));
+    if (use_callback_scope) {
+        Napi::CallbackScope cb_scope(req->env, ctx->async_context);
+        req->deferred.Reject(CreateErrnoError(
+            req->env,
+            req->saved_errno ? req->saved_errno : ENOMEM,
+            req->failed_syscall ? req->failed_syscall : "read",
+            req->path,
+            req->dest_path
+        ));
+    } else {
+        req->deferred.Reject(CreateErrnoError(
+            req->env,
+            req->saved_errno ? req->saved_errno : ENOMEM,
+            req->failed_syscall ? req->failed_syscall : "read",
+            req->path,
+            req->dest_path
+        ));
+    }
     delete req;
     if (ctx->active_requests > 0) {
         ctx->active_requests--;
@@ -66,7 +76,7 @@ static void ScheduleStage(IORequest* req) {
             return;
         }
         if (lres == LinkSchedResult::FatalOom) {
-            RejectFatalOom(req);
+            RejectFatalOom(req, false);
             return;
         }
         if (lres == LinkSchedResult::FallbackUnlinked && TryScheduleSingleSqe(ctx, req)) {
@@ -80,7 +90,7 @@ static void ScheduleStage(IORequest* req) {
     ArmPrepareHookIfNeeded(ctx);
 }
 
-static void DrainPendingQueue(RingContext* ctx) {
+static void DrainPendingQueue(RingContext* ctx, std::vector<IORequest*>* deferred_rejects) {
     while (!ctx->pending_pair2_queue.empty()) {
         IORequest* req = ctx->pending_pair2_queue.front();
         if (req->stage == STAGE_READ_DIRECT_PAIR2) {
@@ -109,7 +119,14 @@ static void DrainPendingQueue(RingContext* ctx) {
         }
         if (lres == LinkSchedResult::FatalOom) {
             ctx->pending_queue.pop_front();
-            RejectFatalOom(req);
+            if (deferred_rejects != nullptr) {
+                if (!req->saved_errno) req->saved_errno = ENOMEM;
+                if (!req->failed_syscall) req->failed_syscall = "read";
+                deferred_rejects->push_back(req);
+            } else {
+                RejectFatalOom(req, true);
+                if (ctx->shutting_down) return;
+            }
             continue;
         }
         if (!TryScheduleSingleSqe(ctx, req)) {

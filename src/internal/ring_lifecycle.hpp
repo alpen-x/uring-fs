@@ -170,6 +170,8 @@ static bool ReinitIdleRing(RingContext* ctx, bool is_credential_reset = false) {
         ctx->TeardownShardPool();
         if (is_credential_reset) {
             ctx->unsupported_reason = "Failed to reinitialize io_uring after UID/GID change: " + FormatUvErrorMessage(ret);
+        } else {
+            ctx->unsupported_reason = "Failed to reinitialize io_uring: " + FormatUvErrorMessage(ret);
         }
         return false;
     }
