@@ -1000,5 +1000,68 @@ describe('v1.6.0 Features & Stage 1/2 Regressions', () => {
       assert.ok(Buffer.isBuffer(wRv.buffers[1]));
       assert.equal(wRv.buffers[1].buffer.byteLength, wRv.buffers[1].byteLength);
     });
+
+    it('Round-2 DRY/KISS/Guards: private UringStats predicates, closed-handle EBADF order, CustomProvider readAt/appendFile, RESOLVE_IN_ROOT writeFiles order, rmdir retry validation', async () => {
+      const r2Dir = await fs.mkdtemp(path.join(tmpDir, 'r2dry-'));
+      const fPath = path.join(r2Dir, 'a.txt');
+      await fs.writeFile(fPath, 'hello');
+
+      // 1. UringStats private predicates (no enumerable _is* fields)
+      const st = await uringFs.stat(fPath);
+      const keys = Object.keys(st);
+      assert.equal(keys.includes('_isFile'), false);
+      assert.equal(keys.includes('_isDirectory'), false);
+      assert.equal(keys.includes('_isSymbolicLink'), false);
+      assert.equal(st.isFile(), true);
+      assert.equal(st.isDirectory(), false);
+      assert.equal(st.isSymbolicLink(), false);
+      assert.equal(st.isFIFO(), false);
+      assert.equal(st.isSocket(), false);
+
+      // 2. Closed handle rejects with EBADF ahead of argument validation on truncate/chmod/chown/utimes
+      const fh = await uringFs.open(fPath, 'r+');
+      await fh.close();
+      await assert.rejects(() => fh.truncate(-1), { code: 'EBADF' });
+      await assert.rejects(() => fh.chmod(-1), { code: 'EBADF' });
+      await assert.rejects(() => fh.chown(-1, 0), { code: 'EBADF' });
+      await assert.rejects(() => fh.utimes('not-a-date', 0), { code: 'EBADF' });
+
+      // 3. CustomProvider readAt & appendFile hooks are invoked when implemented
+      const calls = [];
+      const customHooksProvider = {
+        readFile: (p) => fs.readFile(p),
+        writeFile: (p, d) => fs.writeFile(p, d),
+        stat: (p) => fs.stat(p),
+        unlink: (p) => fs.unlink(p),
+        mkdir: (p, o) => fs.mkdir(p, o),
+        readAt: async (p, off, len) => {
+          calls.push(['readAt', off, len]);
+          return Buffer.from('HOOK');
+        },
+        appendFile: async (p, d) => {
+          calls.push(['appendFile', String(d)]);
+        },
+      };
+      assert.equal((await uringFs.readAt(fPath, 1, 4, { fallback: customHooksProvider })).toString(), 'HOOK');
+      await uringFs.appendFile(fPath, 'more', { fallback: customHooksProvider });
+      assert.deepEqual(calls, [['readAt', 1, 4], ['appendFile', 'more']]);
+
+      // 4. writeFiles fallback serializes aliased RESOLVE_IN_ROOT paths ('../a.txt', '/a.txt', 'a.txt')
+      await uringFs.writeFiles(
+        [
+          { path: '../a.txt', data: 'first' },
+          { path: '/a.txt', data: 'second' },
+          { path: 'a.txt', data: 'final' },
+        ],
+        { beneath: r2Dir, resolve: uringFs.RESOLVE_IN_ROOT, fallback: 'fs' }
+      );
+      assert.equal(await fs.readFile(fPath, 'utf8'), 'final');
+
+      // 5. rmdir validates maxRetries / retryDelay
+      await assert.rejects(() => uringFs.rmdir(r2Dir, { maxRetries: -1 }), {
+        name: 'RangeError',
+        code: 'ERR_OUT_OF_RANGE',
+      });
+    });
   });
 });
