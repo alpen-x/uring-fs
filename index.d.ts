@@ -636,23 +636,30 @@ export function lstatFiles(
   options?: UringBatchStatOptions
 ): Promise<Array<UringStats | UringBigIntStats | null>>;
 
+interface UringReaddirBaseOptions extends UringCommonOptions {
+  recursive?: boolean;
+  bigint?: boolean;
+}
+
 export function readdir(
   path: PathLike,
-  options?: { encoding?: BufferEncoding | null; withFileTypes?: false; stat?: false; recursive?: boolean; signal?: AbortSignal; strict?: boolean; fallback?: FallbackStrategy } | BufferEncoding | null
+  options?: (UringReaddirBaseOptions & { encoding?: BufferEncoding | null; withFileTypes?: false; stat?: false }) | BufferEncoding | null
 ): Promise<string[]>;
 export function readdir(
   path: PathLike,
-  options: { encoding: 'buffer'; withFileTypes?: false; stat?: false; recursive?: boolean; signal?: AbortSignal; strict?: boolean; fallback?: FallbackStrategy } | 'buffer'
+  options: (UringReaddirBaseOptions & { encoding: 'buffer'; withFileTypes?: false; stat?: false }) | 'buffer'
 ): Promise<Buffer[]>;
 export function readdir(
   path: PathLike,
-  options: { encoding?: BufferEncoding | null; withFileTypes: true; stat?: boolean; recursive?: boolean; bigint?: boolean; signal?: AbortSignal; strict?: boolean; fallback?: FallbackStrategy }
-    | { encoding?: BufferEncoding | null; withFileTypes?: boolean; stat: true; recursive?: boolean; bigint?: boolean; signal?: AbortSignal; strict?: boolean; fallback?: FallbackStrategy }
+  options:
+    | (UringReaddirBaseOptions & { encoding?: BufferEncoding | null; withFileTypes: true; stat?: boolean })
+    | (UringReaddirBaseOptions & { encoding?: BufferEncoding | null; withFileTypes?: boolean; stat: true })
 ): Promise<UringDirent<string>[]>;
 export function readdir(
   path: PathLike,
-  options: { encoding: 'buffer'; withFileTypes: true; stat?: boolean; recursive?: boolean; bigint?: boolean; signal?: AbortSignal; strict?: boolean; fallback?: FallbackStrategy }
-    | { encoding: 'buffer'; withFileTypes?: boolean; stat: true; recursive?: boolean; bigint?: boolean; signal?: AbortSignal; strict?: boolean; fallback?: FallbackStrategy }
+  options:
+    | (UringReaddirBaseOptions & { encoding: 'buffer'; withFileTypes: true; stat?: boolean })
+    | (UringReaddirBaseOptions & { encoding: 'buffer'; withFileTypes?: boolean; stat: true })
 ): Promise<UringDirent<Buffer>[]>;
 export function readdir(
   path: PathLike,
@@ -893,36 +900,40 @@ export function writeFileBeneath(
   options?: BufferEncoding | (UringWriteOptions & { resolve?: number }) | null
 ): Promise<void>;
 
+export interface UringBeneathStatOptions extends UringStatOptions {
+  resolve?: number;
+}
+
 export function statBeneath(
   rootDirOrFh: PathLike | UringFileHandle,
   relPath: string,
-  options: UringStatOptions & { bigint: true; resolve?: number }
+  options: UringBeneathStatOptions & { bigint: true }
 ): Promise<UringBigIntStats>;
 export function statBeneath(
   rootDirOrFh: PathLike | UringFileHandle,
   relPath: string,
-  options?: UringStatOptions & { bigint?: false; resolve?: number }
+  options?: UringBeneathStatOptions & { bigint?: false }
 ): Promise<UringStats>;
 export function statBeneath(
   rootDirOrFh: PathLike | UringFileHandle,
   relPath: string,
-  options?: UringStatOptions & { resolve?: number }
+  options?: UringBeneathStatOptions
 ): Promise<UringStats | UringBigIntStats>;
 
 export function lstatBeneath(
   rootDirOrFh: PathLike | UringFileHandle,
   relPath: string,
-  options: UringStatOptions & { bigint: true; resolve?: number }
+  options: UringBeneathStatOptions & { bigint: true }
 ): Promise<UringBigIntStats>;
 export function lstatBeneath(
   rootDirOrFh: PathLike | UringFileHandle,
   relPath: string,
-  options?: UringStatOptions & { bigint?: false; resolve?: number }
+  options?: UringBeneathStatOptions & { bigint?: false }
 ): Promise<UringStats>;
 export function lstatBeneath(
   rootDirOrFh: PathLike | UringFileHandle,
   relPath: string,
-  options?: UringStatOptions & { resolve?: number }
+  options?: UringBeneathStatOptions
 ): Promise<UringStats | UringBigIntStats>;
 
 export const RESOLVE_NO_XDEV: number;

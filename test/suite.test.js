@@ -3845,6 +3845,7 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
     // Error propagation in readFiles & writeFiles
     await assert.rejects(() => uringFs.readFiles([pubFiles[0], missingBatch]), { code: 'ENOENT' });
     await assert.rejects(() => uringFs.writeFiles([[pubFiles[0], 'x'], [batchDir, 'y']]), { code: 'EISDIR' });
+    await uringFs.writeFiles([[pubFiles[0], 'x']]);
 
     // Fallback modes ('fs', 'worker')
     const fsReadBatch = await uringFs.readFiles(pubFiles.slice(0, 2), { encoding: 'utf8', fallback: 'fs' });
