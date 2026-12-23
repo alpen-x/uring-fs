@@ -163,6 +163,8 @@ static Napi::Value ConfigureFixedBuffers(const Napi::CallbackInfo& info) {
     RingContext* ctx = GetContext(env);
     if (!ctx) return env.Null();
 
+    const size_t prev_requested = ctx->fixed_buffers.requested_slots;
+
     if (info.Length() >= 1 && !info[0].IsUndefined() && !info[0].IsNull()) {
         if (info[0].IsString()) {
             std::string m = info[0].As<Napi::String>().Utf8Value();
@@ -194,7 +196,7 @@ static Napi::Value ConfigureFixedBuffers(const Napi::CallbackInfo& info) {
             ctx->fixed_buffers.UnregisterIdle(&ctx->ring, env);
         } else {
             ctx->fixed_buffers.pending_unregister = false;
-            if (ctx->fixed_buffers.registered && ctx->fixed_buffers.requested_slots != ctx->fixed_buffers.slot_count && !ctx->fixed_buffers.AnyInUse()) {
+            if (ctx->fixed_buffers.registered && prev_requested != ctx->fixed_buffers.requested_slots && !ctx->fixed_buffers.AnyInUse()) {
                 ctx->fixed_buffers.UnregisterIdle(&ctx->ring, env);
             }
             if (ctx->fixed_buffers.mode == FixedBuffersMode::Eager && !ctx->fixed_buffers.registered) {

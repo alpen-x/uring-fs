@@ -3347,7 +3347,7 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
     const probe = uringFs.probeRingRestriction();
     if (uringFs.isUringSupported()) {
       assert.equal(stats.restrictionsSupported, true);
-      assert.equal(stats.allowedOpcodesCount, 22);
+      assert.equal(stats.allowedOpcodesCount, stats.ftruncateSupported ? 23 : 22);
       assert.ok(stats.cqSize >= stats.queueDepth, `Expected cqSize (${stats.cqSize}) >= queueDepth (${stats.queueDepth})`);
       assert.equal(stats.cqSize, stats.queueDepth * 4);
       assert.deepEqual(probe, { restricted: true, blockedSocketErrno: -13 });
@@ -3405,7 +3405,7 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
         const stOn = uringFs.getRingStats();
         assert.equal(stOn.restrictionsSupported, true);
         assert.equal(uringFs.getRingStatus().restrictionsSupported, true);
-        assert.equal(stOn.allowedOpcodesCount, 22);
+        assert.equal(stOn.allowedOpcodesCount, stOn.ftruncateSupported ? 23 : 22);
         assert.equal(stOn.directFdsSupported, true);
         assert.deepEqual(uringFs.probeRingRestriction(), { restricted: true, blockedSocketErrno: -13 });
       }
