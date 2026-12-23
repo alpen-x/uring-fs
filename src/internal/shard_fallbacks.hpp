@@ -1,13 +1,14 @@
 #ifndef URING_FS_INTERNAL_SHARD_FALLBACKS_HPP
 #define URING_FS_INTERNAL_SHARD_FALLBACKS_HPP
 
+#include "ring_init_restrictions.hpp"
 #include "shard_slab.hpp"
 
 struct ShardChainSlot {
     size_t item_idx = 0;
     int stage = 0;
     int err = 0;
-    BatchSyscallId err_sys = BATCH_SYS_OPEN;
+    BatchSyscallId err_sys = BatchSyscallId::Open;
     size_t io_bytes = 0;
     bool active = false;
     bool opened_ok = false;
@@ -19,6 +20,7 @@ struct alignas(64) ShardWorker {
     struct io_uring ring{};
     bool ring_ok = false;
     bool direct_ok = false;
+    bool wq_attached = false;
     char* scratch = nullptr;
     size_t scratch_cap_bytes = 0;
 
@@ -67,31 +69,21 @@ struct alignas(64) ShardWorker {
             io_uring_queue_exit(&ring);
             ring_ok = false;
             direct_ok = false;
+            wq_attached = false;
         }
     }
 
-    inline void InitRing(bool restrictions_enabled, bool require_restrictions) {
+    inline void InitRing(bool restrictions_enabled, bool require_restrictions, int attach_wq_fd = -1) {
         ExitRing();
-        if (restrictions_enabled) {
-            int ret = InitRingWithBestFlags(SHARD_RING_DEPTH, &ring, IORING_SETUP_R_DISABLED);
-            if (ret == 0) {
-                uint32_t allowed = 0;
-                if (ApplyRingRestrictions(&ring, &allowed) == 0) {
-                    ring_ok = true;
-                    direct_ok = (io_uring_register_files_sparse(&ring, SHARD_RING_DEPTH) == 0);
-                    return;
-                }
-                io_uring_queue_exit(&ring);
-            }
-            if (require_restrictions) {
-                ring_ok = false;
-                direct_ok = false;
-                return;
-            }
-        }
-        if (InitRingWithBestFlags(SHARD_RING_DEPTH, &ring, 0) == 0) {
+        bool restricted = false;
+        uint32_t allowed = 0;
+        if (InitRingRestrictedOrPlain(SHARD_RING_DEPTH, &ring, restrictions_enabled, require_restrictions, attach_wq_fd, &restricted, &allowed, &wq_attached) == 0) {
             ring_ok = true;
             direct_ok = (io_uring_register_files_sparse(&ring, SHARD_RING_DEPTH) == 0);
+        } else {
+            ring_ok = false;
+            direct_ok = false;
+            wq_attached = false;
         }
     }
 };
@@ -107,6 +99,8 @@ static inline bool AbortShardRingAfterError(
     if (!drained) {
         w.ring_ok = false;
         w.direct_ok = false;
+        w.scratch = nullptr;
+        w.scratch_cap_bytes = 0;
     } else if (!stop_flag.load(std::memory_order_acquire)) {
         w.ExitRing();
     }
@@ -154,23 +148,23 @@ static inline void FinishReadFallback(
     ScopedFd fd(OpenShardFallbackFd(job, item.path.c_str(), O_RDONLY, 0));
     if (fd.fd < 0) {
         item.saved_errno = errno;
-        item.syscall_id = BATCH_SYS_OPEN;
+        item.syscall_id = BatchSyscallId::Open;
         return;
     }
     struct stat st{};
     if (fstat(fd.fd, &st) < 0) {
         item.saved_errno = errno;
-        item.syscall_id = BATCH_SYS_FSTAT;
+        item.syscall_id = BatchSyscallId::Fstat;
         return;
     }
     if (S_ISDIR(st.st_mode)) {
         item.saved_errno = EISDIR;
-        item.syscall_id = BATCH_SYS_READ;
+        item.syscall_id = BatchSyscallId::Read;
         return;
     }
     if (st.st_size < 0) {
         item.saved_errno = EIO;
-        item.syscall_id = BATCH_SYS_FSTAT;
+        item.syscall_id = BatchSyscallId::Fstat;
         return;
     }
     size_t total_size = static_cast<size_t>(st.st_size);
@@ -184,7 +178,7 @@ static inline void FinishReadFallback(
             if (r < 0) {
                 if (errno == EINTR) continue;
                 item.saved_errno = errno;
-                item.syscall_id = BATCH_SYS_READ;
+                item.syscall_id = BatchSyscallId::Read;
                 slab.len = start_off;
                 return;
             }
@@ -192,7 +186,7 @@ static inline void FinishReadFallback(
             size_t dummy_off = 0;
             if (!slab.Append(tmp, static_cast<size_t>(r), &dummy_off)) {
                 item.saved_errno = ENOMEM;
-                item.syscall_id = BATCH_SYS_READ;
+                item.syscall_id = BatchSyscallId::Read;
                 slab.len = start_off;
                 return;
             }
@@ -207,7 +201,7 @@ static inline void FinishReadFallback(
     size_t start_off = slab.len;
     if (!slab.ReserveExtra(total_size)) {
         item.saved_errno = ENOMEM;
-        item.syscall_id = BATCH_SYS_READ;
+        item.syscall_id = BatchSyscallId::Read;
         return;
     }
     size_t copied = 0;
@@ -218,7 +212,7 @@ static inline void FinishReadFallback(
         if (r < 0) {
             if (errno == EINTR) continue;
             item.saved_errno = errno;
-            item.syscall_id = BATCH_SYS_READ;
+            item.syscall_id = BatchSyscallId::Read;
             return;
         }
         if (r == 0) break;
@@ -246,7 +240,7 @@ static inline void FinishWriteFallback(
     ScopedFd fd(OpenShardFallbackFd(job, item.path.c_str(), eff_flags, mode, item.override_dir_fd));
     if (fd.fd < 0) {
         item.saved_errno = errno;
-        item.syscall_id = BATCH_SYS_OPEN;
+        item.syscall_id = BatchSyscallId::Open;
         return;
     }
     size_t written = already_written;
@@ -261,12 +255,12 @@ static inline void FinishWriteFallback(
         if (w < 0) {
             if (errno == EINTR) continue;
             item.saved_errno = errno;
-            item.syscall_id = BATCH_SYS_WRITE;
+            item.syscall_id = BatchSyscallId::Write;
             return;
         }
         if (w == 0) {
             item.saved_errno = EIO;
-            item.syscall_id = BATCH_SYS_WRITE;
+            item.syscall_id = BatchSyscallId::Write;
             return;
         }
         written += static_cast<size_t>(w);
@@ -278,7 +272,7 @@ static inline void FinishWriteFallback(
         } while (fret < 0 && errno == EINTR);
         if (fret < 0) {
             item.saved_errno = errno;
-            item.syscall_id = BATCH_SYS_FSYNC;
+            item.syscall_id = BatchSyscallId::Fsync;
             return;
         }
     }

@@ -5,6 +5,40 @@ All notable changes to `uring-fs` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-23
+
+### Added
+- **Zero-Copy Registered Fixed Buffers (`IORING_REGISTER_BUFFERS` + `IORING_OP_READ_FIXED`):**
+  - Added `readView(path, options?)` and `UringFileHandle.prototype.readViewAt(offset, length?, options?)` returning a `UringBufferLease` backed by a pre-registered `64 KB`-per-slot kernel fixed buffer pool (`src/internal/fixed_buffers.hpp`, `lib/ops_zerocopy.js`).
+  - `UringBufferLease` exposes `view` (`Uint8Array`), `buffer` (`Buffer`), `bytesRead`, `byteLength`, `zeroCopy`, `released`, `release()`, and `[Symbol.dispose]()` (`using lease = await readView(...)`) with `FinalizationRegistry` leak protection, idempotent `release()`, post-release empty-view isolation, and seamless 1-copy fallback when the fixed buffer pool is saturated (`> 64` concurrent leases).
+  - Added `configure({ fixedBuffers, fixedBufferSlots, fixedReadMaxBytes })` (`'lazy'` | `'eager'` | `'disabled'` | `boolean`, `4..64` slots, `0..65536` opportunistic `READ_FIXED` threshold) with deferred `pending_unregister` when disabling while leases are held.
+  - Added fixed-buffer telemetry (`fixedBuffersMode`, `fixedBuffersRegistered`, `fixedBufferSlots`, `fixedBuffersInUse`, `fixedReadMaxBytes`) to `getRingStatus()` and `getRingStats()`.
+- **Shared Kernel Worker Pool (`IORING_SETUP_ATTACH_WQ`):**
+  - Attached the 4 `ShardedRingPool` shard rings to the main ring's kernel worker pool (`IORING_SETUP_ATTACH_WQ`) with automatic fallback when unsupported, plus `shardPoolAttachedWq` telemetry in `getRingStatus()` and `getRingStats()`.
+- **Runtime-Probed `IORING_OP_FTRUNCATE`:**
+  - Probed `IORING_OP_FTRUNCATE` at ring initialization (`ftruncateSupported` telemetry) to execute `UringFileHandle.prototype.truncate()` directly on `io_uring` (with automatic `ftruncate` fallback when unsupported or under `forceFtruncateOpcode` fault injection).
+
+### Changed, Optimized & Hardened (Stage 1 & Stage 2)
+- **C++17 Core Refactoring (`batch_payloads.hpp`, `ring_tables.hpp`, `sqe_prep.hpp`, `uring_compat.hpp`, `napi_error_stat.hpp`, `napi_parse.hpp`):**
+  - Replaced manual `ShardedBatchJob` union/destructor management with type-safe `std::variant` payloads (`src/internal/batch_payloads.hpp`) and exhaustive `std::visit(Overloaded{...})` dispatch, alongside scoped `enum class` domain types (`PosixOffloadOp`, `BatchSyscallId`).
+  - Replaced `std::unordered_map` in `CancelTracker` with O(1) flat open-addressing `FlatCancelMap` (`src/internal/ring_tables.hpp`) for high-churn `AbortSignal` workloads.
+  - Unified opcode allowlists (`ALLOWED_URING_FS_OPCODES_ALL`) and progressive ring initialization helpers (`InitRingRestrictedOrPlain`) across main and shard rings.
+  - **Round 10–11 Modern C++17–26 Granularity (`<= 358` L across 44 files) & Builder/Combinator Architecture:**
+    - Extracted `src/internal/napi_error_stat.hpp` (thread-safe `uv_strerror_r`), `src/internal/napi_parse.hpp` (`Expected<T, E>` in `compat_std.hpp`, `ParseSafeInt64Arg`), `ring_init_restrictions.hpp`, `io_request_lifecycle.hpp`, `linked_sqe_chains.hpp`, `completions_linked_core.hpp`, `completions_linked_read.hpp`, `completions_copy.hpp`, and `napi_ops_control.hpp` (automated test gate `<= 360` L, max `358` L).
+    - Enforced CWE-158 null-byte rejection at all C++ N-API path entrypoints (`R10-P1-2`), fixed `ReadAtUring` credential-reset ordering before opportunistic fixed-buffer acquisition (`R10-P1-1`), converted `src/addon.cc` exports to `static` linkage with table-driven `kMethodExports[]` / `kConstantExports[]` registration, and introduced `IORequestBuilder` (`io_request_builder.hpp`) and higher-order N-API combinators (`SubmitHandleVectoredOp`, `SubmitHandleRangeOp`, `SubmitPosixPathOp`, `SubmitPosixFdOp`).
+  - **Round 12–14 C++ Memory Safety, Re-Entrancy & Kernel Tiering:**
+    - Backed `FixedBufferArena` (`fixed_buffers.hpp`) with a non-detachable `SharedArrayBuffer` (`shared` V8 backing, `Napi::ObjectReference`, non-copyable/non-movable), eliminating `ArrayBuffer.prototype.transfer()` DMA UAF on `UringBufferLease`.
+    - Eliminated `Napi::CallbackScope` re-entrancy inside `ProcessCompletions` -> `DrainPendingQueue` -> `RejectFatalOom` (`scheduler.hpp`, `ring_loop.hpp`) by deferring `FatalOom` rejections until after `in_poll_callback = false`.
+    - Staged single-op `ArrayBufferView` payloads (`writeFile`, `writeFileBeneath`, `fh.write`, `fh.read`, `readv`, `writev`, `fh.readv`, `fh.writev`) on the JS thread with post-completion view checks (`CopyStagedReadToView`, `CopyStagedReadvToViews`), preventing `ArrayBuffer.prototype.transfer()` UAF.
+    - Hardened non-quiescent shard teardown (`AbortShardRingAfterError` detaches `w.scratch`; heap-allocated `slot_stx`/`slot_how` released on `!drained` in `shard_stat_ops.hpp` / `dir_ops.hpp`) and `-EBUSY` CQE reaping in `DrainRingForShutdown`.
+    - Split `IORING_REGISTER_RESTRICTIONS` into 5 kernel tiers (`23` opcodes on Linux 6.9+, `22` on 5.15–6.8, `19` on 5.11+, `17` on 5.10 LTS), removed unused `IORING_REGISTER_SYNC_CANCEL`, switched `probeRingRestriction()` to `IORING_OP_CONNECT` (16) for Linux 5.10–5.18 accuracy, and fixed `ParseSafeInt64Arg` lower bounds, `FhTruncateUring` 3-arg `undefined` length handling, `HandleLinkedWriteFile` `O_NOFOLLOW` retry preservation, and `RmRecursiveOnShard` `errno`/`cached_pfd` hygiene.
+  - **JS/TS Architecture (`<= 349` L across 24 `lib/*.js` files), Confinement, Worker & DRY Hardening:**
+    - Decomposed `lib/` into focused single-responsibility modules (`lib/errors.js`, `lib/options.js`, `lib/native_loader.js`, `lib/backend_config.js`, `lib/microtask_batcher.js`, `lib/file_handle_ops.js`, `lib/beneath_resolver.js`), preserving `82/82` CJS/ESM/TS export parity (`94` tests; `95.95%` lines / `91.54%` branches / `92.69%` functions coverage).
+    - Consolidated `createMicrotaskBatcher` (`try/catch` rejection safety), `delayWithAbort` & `retryWithAbort` (`errors.js`), `getDirentType` (`dirent.js`), `MAX_IO_CHUNK` (`constants.js`), `toWorkerBuffer` (`worker_fallback.js`), `execWorkerBeneath` & `computeClampedBeneathDisplayPath` (`beneath_resolver.js`), `parseVectoredFileArgs` (`file_handle_ops.js`), `createDualPathMetaOp` (`ops_meta.js`), and private `UringStats` predicates (`stats.js`).
+    - Hardened fallback confinement & parity: `writeFileBeneath` `O_NOFOLLOW` fallback enforcement, `openBeneath` `RESOLVE_IN_ROOT` clamped `fh.path` & `writeFiles` aliased-path serialization, fail-closed `CustomProvider` when omitting `lstat`, `writeFiles` atomic `flags` + symlink replacement parity, `worker_script.js` exact-sized non-pooled buffers (`Buffer.allocUnsafeSlow`), `readView` `length: 0` routing/validation & post-release `byteLength === 0`, `statFiles` fatal-error propagation + empty-array validation, uniform `UringFileHandle` `EBADF`-first guard order & `writeAt` non-negative `position` validation, `CustomProvider.readAt`/`appendFile` hooks, `rmdir` native `maxRetries`/`retryDelay`, and sound TypeScript definitions (`UringBatchWriteOptions`, `UringBeneathStatOptions`, `UringReaddirBaseOptions`, `stat*`/`readdir` overloads).
+- **CI & Lint Hardening (`.github/workflows/ci.yml`, `scripts/lint.js`):**
+  - Added `concurrency` group, `npm ci`, `npm run test:fallback`, Windows path normalization in `scripts/lint.js`, and bidirectional CJS/ESM named-export parity checks.
+
 ## [1.5.0] - 2026-12-16
 
 ### Added

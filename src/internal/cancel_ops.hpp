@@ -7,11 +7,7 @@ static inline bool CancelIORequestByToken(RingContext* ctx, uint64_t token) {
     if (!ctx || !ctx->ring_supported || ctx->shutting_down || token == 0) {
         return false;
     }
-    auto it = ctx->cancel_map.find(token);
-    if (it == ctx->cancel_map.end()) {
-        return false;
-    }
-    IORequest* req = it->second;
+    IORequest* req = ctx->cancel_map.find_ptr(token);
     if (!req || req->cancel_requested) {
         return false;
     }
@@ -69,30 +65,38 @@ static inline bool CancelIORequestByToken(RingContext* ctx, uint64_t token) {
         return false;
     }
     req->cancel_requested = true;
-    io_uring_prep_cancel64(sqe, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(req)), 0);
+    int cancel_flags = 0;
+#ifdef IORING_ASYNC_CANCEL_ALL
+    cancel_flags = IORING_ASYNC_CANCEL_ALL;
+#endif
+    io_uring_prep_cancel64(sqe, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(req)), cancel_flags);
     io_uring_sqe_set_data64(sqe, 0ULL);
     ctx->unsubmitted_sqes++;
     ctx->in_flight_sqes++;
     ctx->stats.total_sqes_prepared++;
     ctx->stats.cancel_requests++;
     FlushSubmissions(ctx);
+    if (ctx->unsubmitted_sqes > 0) {
+        ArmPrepareHookIfNeeded(ctx);
+    }
     return true;
 }
 
-Napi::Value GetLastCancelToken(const Napi::CallbackInfo& info) {
+static Napi::Value GetLastCancelToken(const Napi::CallbackInfo& info) {
     RingContext* ctx = GetContext(info.Env());
     return Napi::Number::New(info.Env(), static_cast<double>(ctx ? ctx->last_cancel_token : 0ULL));
 }
 
-Napi::Value CancelRequestUring(const Napi::CallbackInfo& info) {
+static Napi::Value CancelRequestUring(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (info.Length() < 1 || !info[0].IsNumber()) {
         return Napi::Boolean::New(env, false);
     }
-    int64_t raw = info[0].As<Napi::Number>().Int64Value();
-    if (raw <= 0) {
+    double d = info[0].As<Napi::Number>().DoubleValue();
+    if (!std::isfinite(d) || std::trunc(d) != d || d <= 0.0 || d > 9007199254740991.0) {
         return Napi::Boolean::New(env, false);
     }
+    int64_t raw = static_cast<int64_t>(d);
     RingContext* ctx = GetContext(env);
     bool ok = CancelIORequestByToken(ctx, static_cast<uint64_t>(raw));
     return Napi::Boolean::New(env, ok);

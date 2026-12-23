@@ -16,6 +16,31 @@ struct LinuxDirent64Layout {
 static constexpr size_t kDirent64NameOffset = offsetof(LinuxDirent64Layout, d_name);
 static constexpr size_t kGetdentsScratchBytes = 65536ULL;
 
+class NullTerminatedView {
+public:
+    constexpr NullTerminatedView() noexcept = default;
+    constexpr NullTerminatedView(const char* p, size_t n) noexcept : data_(p), size_(n) {}
+
+    [[nodiscard]] constexpr const char* c_str() const noexcept { return data_; }
+    [[nodiscard]] constexpr const char* data() const noexcept { return data_; }
+    [[nodiscard]] constexpr size_t size() const noexcept { return size_; }
+    [[nodiscard]] constexpr bool empty() const noexcept { return size_ == 0; }
+    [[nodiscard]] constexpr std::string_view view() const noexcept {
+        return std::string_view(data_, size_);
+    }
+
+private:
+    const char* data_ = "";
+    size_t size_ = 0;
+};
+
+[[nodiscard]] constexpr bool operator==(NullTerminatedView a, std::string_view b) noexcept {
+    return a.view() == b;
+}
+[[nodiscard]] constexpr bool operator==(std::string_view a, NullTerminatedView b) noexcept {
+    return a == b.view();
+}
+
 template <typename Fn>
 static inline int ReadDirEntriesGetdents64(ShardWorker& w, int dfd, Fn&& on_entry) {
     alignas(8) char stack_buf[16384];
@@ -53,7 +78,7 @@ static inline int ReadDirEntriesGetdents64(ShardWorker& w, int dfd, Fn&& on_entr
             if (name_len > 0 && name_len < max_name &&
                 !(name[0] == '.' && (name_len == 1 || (name_len == 2 && name[1] == '.')))) {
                 // `name[name_len] == '\0'` is guaranteed by `name_len < max_name`.
-                on_entry(std::string_view(name, name_len), hdr.d_type);
+                on_entry(NullTerminatedView(name, name_len), hdr.d_type);
             }
             pos += hdr.d_reclen;
         }
@@ -112,6 +137,42 @@ static inline void FinishWalkDir(
     }
     if (added || st.active_workers == 0) {
         st.cv.notify_all();
+    }
+}
+
+template <typename InitFn, typename ProcessDirFn, typename OnLastShardFn>
+static inline void RunParallelDirWalk(
+    ParallelWalkState& st,
+    bool record_rm_subdirs,
+    const std::atomic<bool>& stop_flag,
+    InitFn&& init_fn,
+    ProcessDirFn&& process_dir_fn,
+    OnLastShardFn&& on_last_shard_fn
+) {
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        if (!st.init_done) {
+            init_fn(st);
+            st.init_done = true;
+            st.cv.notify_all();
+        }
+    }
+
+    std::vector<std::string> discovered;
+    std::string cur_rel;
+    while (PopNextWalkDir(st, stop_flag, &cur_rel)) {
+        discovered.clear();
+        bool keep_going = process_dir_fn(st, cur_rel, discovered);
+        FinishWalkDir(st, discovered, record_rm_subdirs);
+        if (!keep_going) {
+            break;
+        }
+    }
+
+    if (st.finished_shards.fetch_add(1, std::memory_order_acq_rel) == SHARD_COUNT - 1U) {
+        if (!stop_flag.load(std::memory_order_acquire)) {
+            on_last_shard_fn(st);
+        }
     }
 }
 

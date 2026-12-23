@@ -24,96 +24,25 @@ static constexpr size_t MAX_SHARD_SLAB_BYTES = 256ULL * 1024ULL * 1024ULL;
 static constexpr uint32_t MAX_BATCH_ITEMS = 65536U;
 static constexpr size_t MAX_BATCH_WRITE_BYTES = 256ULL * 1024ULL * 1024ULL;
 
-enum BatchSyscallId : int32_t {
-    BATCH_SYS_OPEN = 0,
-    BATCH_SYS_READ = 1,
-    BATCH_SYS_FSTAT = 2,
-    BATCH_SYS_WRITE = 3,
-    BATCH_SYS_FSYNC = 4,
-    BATCH_SYS_CLOSE = 5,
-    BATCH_SYS_STAT = 6,
-    BATCH_SYS_LSTAT = 7,
-    BATCH_SYS_OPENAT2 = 8,
-    BATCH_SYS_SCANDIR = 9,
+enum class PosixOffloadOp : uint8_t {
+    Truncate = 0,
+    Ftruncate = 1,
+    Readlink = 2,
+    Realpath = 3,
+    Chmod = 4,
+    Fchmod = 5,
+    Chown = 6,
+    Fchown = 7,
+    Lchown = 8,
+    Utimes = 9,
+    Futimes = 10,
+    Lutimes = 11,
+    Mkdtemp = 12,
+    Rm = 13,
+    MkdirRecursive = 14,
+    ReadlinkBatch = 15,
+    RealpathBatch = 16,
 };
-
-enum BatchJobKind : uint8_t {
-    BATCH_JOB_READ = 0,
-    BATCH_JOB_WRITE = 1,
-    BATCH_JOB_STATX = 2,
-    BATCH_JOB_READDIR = 3,
-    BATCH_JOB_POSIX = 4,
-};
-
-enum PosixOffloadOp : uint8_t {
-    POSIX_OP_TRUNCATE = 0,
-    POSIX_OP_FTRUNCATE = 1,
-    POSIX_OP_READLINK = 2,
-    POSIX_OP_REALPATH = 3,
-    POSIX_OP_CHMOD = 4,
-    POSIX_OP_FCHMOD = 5,
-    POSIX_OP_CHOWN = 6,
-    POSIX_OP_FCHOWN = 7,
-    POSIX_OP_LCHOWN = 8,
-    POSIX_OP_UTIMES = 9,
-    POSIX_OP_FUTIMES = 10,
-    POSIX_OP_LUTIMES = 11,
-    POSIX_OP_MKDTEMP = 12,
-    POSIX_OP_RM = 13,
-    POSIX_OP_MKDIR_RECURSIVE = 14,
-    POSIX_OP_READLINK_BATCH = 15,
-    POSIX_OP_REALPATH_BATCH = 16,
-};
-
-static constexpr size_t STAT_PACKED_STRIDE = 16;
-
-static inline void PackStatxToDoubles(const struct statx& stx, double* dst) {
-    dst[0] = 0.0;
-    dst[1] = static_cast<double>(makedev(stx.stx_dev_major, stx.stx_dev_minor));
-    dst[2] = static_cast<double>(makedev(stx.stx_rdev_major, stx.stx_rdev_minor));
-    dst[3] = static_cast<double>(stx.stx_size);
-    dst[4] = static_cast<double>(stx.stx_mode);
-    dst[5] = static_cast<double>(stx.stx_uid);
-    dst[6] = static_cast<double>(stx.stx_gid);
-    dst[7] = static_cast<double>(stx.stx_ino);
-    dst[8] = static_cast<double>(stx.stx_nlink);
-    dst[9] = static_cast<double>(stx.stx_blksize);
-    dst[10] = static_cast<double>(stx.stx_blocks);
-    dst[11] = TimespecToMs(stx.stx_atime.tv_sec, stx.stx_atime.tv_nsec);
-    dst[12] = TimespecToMs(stx.stx_mtime.tv_sec, stx.stx_mtime.tv_nsec);
-    dst[13] = TimespecToMs(stx.stx_ctime.tv_sec, stx.stx_ctime.tv_nsec);
-    dst[14] = (stx.stx_mask & STATX_BTIME)
-        ? TimespecToMs(stx.stx_btime.tv_sec, stx.stx_btime.tv_nsec)
-        : dst[13];
-    dst[15] = 0.0;
-}
-
-static inline void PackPosixStatToDoubles(const struct stat& st, double* dst) {
-    dst[0] = 0.0;
-    dst[1] = static_cast<double>(st.st_dev);
-    dst[2] = static_cast<double>(st.st_rdev);
-    dst[3] = static_cast<double>(st.st_size);
-    dst[4] = static_cast<double>(st.st_mode);
-    dst[5] = static_cast<double>(st.st_uid);
-    dst[6] = static_cast<double>(st.st_gid);
-    dst[7] = static_cast<double>(st.st_ino);
-    dst[8] = static_cast<double>(st.st_nlink);
-    dst[9] = static_cast<double>(st.st_blksize);
-    dst[10] = static_cast<double>(st.st_blocks);
-    dst[11] = TimespecToMs(st.st_atim.tv_sec, st.st_atim.tv_nsec);
-    dst[12] = TimespecToMs(st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
-    dst[13] = TimespecToMs(st.st_ctim.tv_sec, st.st_ctim.tv_nsec);
-    dst[14] = dst[13];
-    dst[15] = 0.0;
-}
-
-static inline void PackStatErrorToDoubles(int pos_errno, BatchSyscallId sys_id, double* dst) {
-    dst[0] = -static_cast<double>(pos_errno > 0 ? pos_errno : EIO);
-    dst[1] = static_cast<double>(sys_id);
-    for (size_t i = 2; i < STAT_PACKED_STRIDE; ++i) {
-        dst[i] = 0.0;
-    }
-}
 
 struct ReaddirRawEntry {
     std::string name;
@@ -140,6 +69,23 @@ struct ScopedFd {
             o.fd = -1;
         }
         return *this;
+    }
+
+    [[nodiscard]] int get() const noexcept {
+        return fd;
+    }
+
+    explicit operator bool() const noexcept {
+        return fd >= 0;
+    }
+
+    void reset(int new_fd = -1) noexcept {
+        if (fd != new_fd) {
+            if (fd >= 0) {
+                close(fd);
+            }
+            fd = new_fd;
+        }
     }
 };
 
@@ -178,7 +124,7 @@ struct BatchFileItem {
     size_t slab_offset = 0;
     size_t bytes_read = 0;
     int saved_errno = 0;
-    BatchSyscallId syscall_id = BATCH_SYS_OPEN;
+    BatchSyscallId syscall_id = BatchSyscallId::Open;
 };
 
 struct alignas(64) ShardSlab {
@@ -254,53 +200,98 @@ struct alignas(64) ShardSlab {
     }
 };
 
+#include "batch_payloads.hpp"
+
 struct ShardedBatchJob {
     Napi::Env env;
     Napi::Promise::Deferred deferred;
-    BatchJobKind kind = BATCH_JOB_READ;
-    PosixOffloadOp posix_op = POSIX_OP_TRUNCATE;
-    bool is_lstat = false;
-    bool readdir_with_types = false;
-    bool readdir_with_stat = false;
-    bool readdir_recursive = false;
-    bool readdir_buffer_names = false;
-    bool posix_recursive = false;
-    bool posix_force = false;
-    bool posix_return_buffer = false;
-    bool posix_has_result = false;
-    bool atomic_write = false;
-    int open_flags = O_RDONLY;
-    mode_t mode = 0666;
-    int posix_fd = -1;
-    int64_t posix_len = 0;
-    uid_t posix_uid = 0;
-    gid_t posix_gid = 0;
-    double posix_atime_sec = 0.0;
-    double posix_mtime_sec = 0.0;
-    bool flush_after_write = false;
     int dir_fd = AT_FDCWD;
     bool use_openat2 = false;
     uint64_t resolve_flags = 0;
-    size_t optimistic_read_size = 65536;
     size_t active_req_weight = 0;
     int job_errno = 0;
-    BatchSyscallId job_syscall = BATCH_SYS_SCANDIR;
-    const char* posix_syscall_name = "posix";
-    std::string dir_path;
-    std::string posix_result_str;
+    BatchSyscallId job_syscall = BatchSyscallId::Scandir;
     std::vector<BatchFileItem> items;
-    std::vector<double> stat_packed;
-    std::vector<ReaddirRawEntry> dir_entries;
     std::unique_ptr<ParallelWalkState> walk;
-    ShardSlab write_staging;
     ShardSlab slabs[SHARD_COUNT];
     std::atomic<uint32_t> pending_shards{SHARD_COUNT};
     std::atomic<uint64_t> total_sqes{0};
     std::atomic<uint64_t> total_submits{0};
     std::atomic<uint64_t> total_cqes{0};
+    BatchJobPayload payload;
 
-    explicit ShardedBatchJob(Napi::Env e)
-        : env(e), deferred(Napi::Promise::Deferred::New(e)) {}
+    template <typename PayloadT>
+    explicit ShardedBatchJob(Napi::Env e, PayloadT&& p)
+        : env(e),
+          deferred(Napi::Promise::Deferred::New(e)),
+          payload(std::forward<PayloadT>(p)) {}
+
+    template <typename PayloadT>
+    ShardedBatchJob(Napi::Env e, Napi::Promise::Deferred d, PayloadT&& p)
+        : env(e),
+          deferred(d),
+          payload(std::forward<PayloadT>(p)) {}
+
+    [[nodiscard]] inline std::vector<size_t> CollectShardIndices(uint32_t shard_id) const {
+        std::vector<size_t> indices;
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i].target_shard == shard_id) {
+                indices.push_back(i);
+            }
+        }
+        return indices;
+    }
+
+    [[nodiscard]] inline BatchReadPayload& read_payload() noexcept {
+        auto* p = std::get_if<BatchReadPayload>(&payload);
+        URING_ASSERT(p != nullptr && "ShardedBatchJob::read_payload kind mismatch");
+        return *p;
+    }
+    [[nodiscard]] inline const BatchReadPayload& read_payload() const noexcept {
+        const auto* p = std::get_if<BatchReadPayload>(&payload);
+        URING_ASSERT(p != nullptr && "ShardedBatchJob::read_payload kind mismatch");
+        return *p;
+    }
+    [[nodiscard]] inline BatchWritePayload& write_payload() noexcept {
+        auto* p = std::get_if<BatchWritePayload>(&payload);
+        URING_ASSERT(p != nullptr && "ShardedBatchJob::write_payload kind mismatch");
+        return *p;
+    }
+    [[nodiscard]] inline const BatchWritePayload& write_payload() const noexcept {
+        const auto* p = std::get_if<BatchWritePayload>(&payload);
+        URING_ASSERT(p != nullptr && "ShardedBatchJob::write_payload kind mismatch");
+        return *p;
+    }
+    [[nodiscard]] inline BatchStatxPayload& statx_payload() noexcept {
+        auto* p = std::get_if<BatchStatxPayload>(&payload);
+        URING_ASSERT(p != nullptr && "ShardedBatchJob::statx_payload kind mismatch");
+        return *p;
+    }
+    [[nodiscard]] inline const BatchStatxPayload& statx_payload() const noexcept {
+        const auto* p = std::get_if<BatchStatxPayload>(&payload);
+        URING_ASSERT(p != nullptr && "ShardedBatchJob::statx_payload kind mismatch");
+        return *p;
+    }
+    [[nodiscard]] inline BatchReaddirPayload& readdir_payload() noexcept {
+        auto* p = std::get_if<BatchReaddirPayload>(&payload);
+        URING_ASSERT(p != nullptr && "ShardedBatchJob::readdir_payload kind mismatch");
+        return *p;
+    }
+    [[nodiscard]] inline const BatchReaddirPayload& readdir_payload() const noexcept {
+        const auto* p = std::get_if<BatchReaddirPayload>(&payload);
+        URING_ASSERT(p != nullptr && "ShardedBatchJob::readdir_payload kind mismatch");
+        return *p;
+    }
+    [[nodiscard]] inline BatchPosixPayload& posix_payload() noexcept {
+        auto* p = std::get_if<BatchPosixPayload>(&payload);
+        URING_ASSERT(p != nullptr && "ShardedBatchJob::posix_payload kind mismatch");
+        return *p;
+    }
+    [[nodiscard]] inline const BatchPosixPayload& posix_payload() const noexcept {
+        const auto* p = std::get_if<BatchPosixPayload>(&payload);
+        URING_ASSERT(p != nullptr && "ShardedBatchJob::posix_payload kind mismatch");
+        return *p;
+    }
 
     inline void AddRingMetrics(uint64_t sqes, uint64_t submits, uint64_t cqes) noexcept {
         total_sqes.fetch_add(sqes, std::memory_order_relaxed);

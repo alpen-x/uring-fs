@@ -22,6 +22,7 @@ struct ReapedCqe {
 enum OperationType {
     OP_READ_FILE,
     OP_READ_AT,
+    OP_READ_VIEW,
     OP_READ_BATCH_AT,
     OP_READV,
     OP_WRITEV,
@@ -30,12 +31,14 @@ enum OperationType {
     OP_FH_OPEN,
     OP_FH_READ,
     OP_FH_READ_AT,
+    OP_FH_READ_VIEW_AT,
     OP_FH_WRITE,
     OP_FH_READV,
     OP_FH_WRITEV,
     OP_FH_FSYNC,
     OP_FH_FALLOCATE,
     OP_FH_FADVISE,
+    OP_FH_FTRUNCATE,
     OP_FH_STAT,
     OP_FH_CLOSE,
     OP_WRITE_FILE,
@@ -65,6 +68,7 @@ enum RequestStage {
     STAGE_WRITEV,
     STAGE_FALLOCATE,
     STAGE_FADVISE,
+    STAGE_FTRUNCATE,
     STAGE_COPY_SPLICE_IN,
     STAGE_COPY_SPLICE_OUT,
     STAGE_FSYNC,
@@ -95,63 +99,67 @@ struct IORequest {
     std::string path;
     std::string dest_path;
     std::string dir_path;
-    int fd;
-    int dest_fd;
+    int fd = -1;
+    int dest_fd = -1;
     int dir_fd = AT_FDCWD;
     bool owns_dir_fd = false;
     bool use_openat2 = false;
     uint64_t resolve_flags = 0;
     struct open_how open_how_buf = {};
-    int pipefd[2];
-    int open_flags;
-    int copy_flags;
-    int access_mode;
-    unsigned int fsync_flags;
-    bool flush_after_write;
-    mode_t mode;
+    int pipefd[2] = { -1, -1 };
+    int open_flags = 0;
+    int copy_flags = 0;
+    int access_mode = 0;
+    unsigned int fsync_flags = 0;
+    bool flush_after_write = false;
+    mode_t mode = 0666;
 
-    int direct_slot;
-    bool is_linked_chain;
-    uint32_t pending_linked_cqes;
-    int linked_stage_index;
-    bool open_succeeded;
-    bool needs_retry;
-    bool skip_linked;
+    int direct_slot = -1;
+    int fixed_slot = -1;
+    uint32_t fixed_lease_id = 0;
+    bool is_linked_chain = false;
+    uint32_t pending_linked_cqes = 0;
+    int linked_stage_index = 0;
+    bool open_succeeded = false;
+    bool needs_retry = false;
+    bool skip_linked = false;
     bool close_canceled = false;
     bool writev_completed = false;
     bool continue_short_read = false;
     uint64_t cancel_token = 0;
     bool cancel_requested = false;
+    bool delegated_to_shard = false;
 
-    bool owns_descriptor;
-    bool buffer_is_external;
+    bool owns_descriptor = true;
+    bool buffer_is_external = false;
 
-    bool optimistic_read;
-    size_t optimistic_read_size;
+    bool optimistic_read = false;
+    size_t optimistic_read_size = 0;
 
-    char* buffer;
-    size_t buffer_capacity;
-    const char* write_ptr;
+    char* buffer = nullptr;
+    size_t buffer_capacity = 0;
+    size_t target_view_offset = 0;
+    const char* write_ptr = nullptr;
     std::string write_str_holder;
     Napi::ObjectReference write_buf_ref;
 
-    size_t size;
-    size_t offset;
-    uint64_t file_offset;
-    size_t write_offset;
-    size_t splice_in_pipe;
+    size_t size = 0;
+    size_t offset = 0;
+    uint64_t file_offset = 0;
+    size_t write_offset = 0;
+    size_t splice_in_pipe = 0;
 
-    int falloc_mode;
-    int fadvise_advice;
+    int falloc_mode = 0;
+    int fadvise_advice = 0;
     std::vector<struct iovec> iovecs;
     std::vector<Napi::Reference<Napi::Object>> iovec_refs;
 
     std::vector<BatchSlice> batch_slices;
-    size_t current_slice_idx;
+    size_t current_slice_idx = 0;
 
-    int saved_errno;
-    const char* failed_syscall;
-    struct statx stx;
+    int saved_errno = 0;
+    const char* failed_syscall = nullptr;
+    struct statx stx = {};
 
     IORequest* prev_live = nullptr;
     IORequest* next_live = nullptr;
@@ -162,6 +170,19 @@ struct IORequest {
     IORequest& operator=(const IORequest&) = delete;
     IORequest(IORequest&&) = delete;
     IORequest& operator=(IORequest&&) = delete;
+
+    inline void BeginLinkedChain(uint32_t num_sqes, int slot = -2) noexcept {
+        if (slot != -2) {
+            direct_slot = slot;
+            open_succeeded = false;
+            writev_completed = false;
+        }
+        is_linked_chain = true;
+        pending_linked_cqes = num_sqes;
+        linked_stage_index = 0;
+        needs_retry = false;
+        close_canceled = false;
+    }
 
     ~IORequest();
 };
@@ -194,7 +215,10 @@ inline bool DrainRingForShutdown(struct io_uring* r, uint32_t in_flight, int tim
     }
     uint32_t expected = in_flight;
     if (sqe) {
-        unsigned cancel_flags = IORING_ASYNC_CANCEL_ANY;
+        unsigned cancel_flags = 0;
+#ifdef IORING_ASYNC_CANCEL_ANY
+        cancel_flags |= IORING_ASYNC_CANCEL_ANY;
+#endif
 #ifdef IORING_ASYNC_CANCEL_ALL
         cancel_flags |= IORING_ASYNC_CANCEL_ALL;
 #endif
@@ -207,6 +231,23 @@ inline bool DrainRingForShutdown(struct io_uring* r, uint32_t in_flight, int tim
         do {
             sret = io_uring_submit(r);
         } while (sret == -EINTR);
+        if (sret == -EBUSY) {
+            bool reaped_any = false;
+            struct io_uring_cqe* cqe = nullptr;
+            while (io_uring_peek_cqe(r, &cqe) == 0 && cqe != nullptr) {
+                reaped_any = true;
+                __u64 tag = io_uring_cqe_get_data64(cqe);
+                int32_t res = cqe->res;
+                io_uring_cqe_seen(r, cqe);
+                if (tag != SHUTDOWN_CANCEL_TAG && tag != LIBURING_UDATA_TIMEOUT) {
+                    on_cqe(static_cast<uint64_t>(tag), res);
+                }
+                if (expected > 0) expected--;
+                cqe = nullptr;
+            }
+            if (reaped_any) continue;
+            return false;
+        }
         if (sret <= 0) return false;
     }
 

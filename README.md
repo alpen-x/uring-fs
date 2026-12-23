@@ -11,7 +11,7 @@ In Node.js, network I/O is non-blocking via `epoll`, but regular file I/O (`node
 When a server performs CPU-bound thread-pool work (such as password hashing, TLS/crypto, or Gzip/Brotli compression), `fs.promises.readFile` stalls in the queue waiting for a worker thread.
 
 **`uring-fs`** solves this by:
-1. **100% Asynchronous Kernel State Machine:** Executes `openat`, `openat2`, `statx`, `read`, `write`, `splice`, `fsync`, `renameat`, `symlinkat`, `linkat`, `mkdirat`, `unlinkat`, `async_cancel`, and `close` entirely inside the Linux kernel's `io_uring` submission/completion rings (`SQ`/`CQ`), using **zero `libuv` worker threads**.
+1. **100% Asynchronous Kernel State Machine:** Executes `openat`, `openat2`, `statx`, `read`, `read_fixed`, `write`, `ftruncate`, `splice`, `fsync`, `renameat`, `symlinkat`, `linkat`, `mkdirat`, `unlinkat`, `async_cancel`, and `close` entirely inside the Linux kernel's `io_uring` submission/completion rings (`SQ`/`CQ`), using **zero `libuv` worker threads**.
 2. **Direct File Descriptors (`io_uring_register_files_sparse`) & Kernel Operation Chaining (`IOSQE_IO_LINK`):**
    - Registers a 1,024-slot in-kernel Direct File Descriptor table (`IOSQE_FIXED_FILE`), completely bypassing the POSIX process file descriptor table (`/proc/self/fd`) and eliminating kernel `files_struct` lock contention.
    - Chains multi-step lifecycles (`OPENAT_DIRECT` ➔ `WRITE` [➔ `FSYNC`] ➔ `CLOSE_DIRECT`, and linked `READ` pipelines) inside the kernel via `IOSQE_IO_LINK` in a single submission without returning to user space between steps.
@@ -217,7 +217,7 @@ await using rootFh = await open('/srv/workspace', 'r');
 await using safeFh = await openBeneath(rootFh, 'nested/config.json', 'r', { resolve: RESOLVE_BENEATH });
 const confinedBatch = await readFiles(['a.txt', 'b.txt'], { beneath: rootFh });
 await writeFiles([['nested/out.json', '{}']], { beneath: rootFh, atomic: true });
-// Ring opcode sandbox: getRingStatus() / probeRingRestriction() (IORING_REGISTER_RESTRICTIONS locks 22 fs opcodes, blocking socket with -EACCES)
+// Ring opcode sandbox: getRingStatus() / probeRingRestriction() (IORING_REGISTER_RESTRICTIONS locks 17–23 fs opcodes by kernel version, blocking IORING_OP_CONNECT with -EACCES)
 
 // 7. v1.5.0 4-Shard Stat Batch & Off-libuv Directory Traversal with Inline Statx:
 const statsBatch = await statFiles(['a.txt', 'missing.txt'], { throwOnError: false, bigint: true });
@@ -228,6 +228,14 @@ const ac = new AbortController();
 setTimeout(() => ac.abort(), 10);
 await readFile('/srv/workspace/large.bin', { signal: ac.signal }).catch(() => {});
 await rm('/srv/workspace/tmp-dir', { recursive: true, force: true });
+
+// 9. v1.6.0 Zero-Copy Registered Fixed Buffers (IORING_REGISTER_BUFFERS + READ_FIXED):
+configure({ fixedBuffers: 'lazy', fixedBufferSlots: 64, fixedReadMaxBytes: 4096 });
+{
+  using lease = await readView('/srv/workspace/data.bin', { offset: 0, length: 4096 });
+  // lease.zeroCopy === true on Linux io_uring; lease.view / lease.buffer point into a non-detachable SharedArrayBuffer arena
+  console.log(lease.bytesRead, lease.zeroCopy);
+} // automatically calls lease[Symbol.dispose]() -> lease.release()
 ```
 
 ---
@@ -237,6 +245,9 @@ await rm('/srv/workspace/tmp-dir', { recursive: true, force: true });
 | Function | Kernel `io_uring` Opcode(s) | Description |
 | :--- | :--- | :--- |
 | `readBatchAt(path, ranges, options?)` | `OPENAT_DIRECT` ➔ `N * READ` ➔ `CLOSE_DIRECT` *(`IOSQE_IO_LINK`)* | Batched positional read of multiple ranges in a single kernel roundtrip |
+| `readView(path, options?)` | `OPENAT_DIRECT` ➔ `READ_FIXED` ➔ `CLOSE_DIRECT` *(`IOSQE_IO_LINK`)* | Zero-copy read into kernel-registered fixed buffer returning a disposable `UringBufferLease` |
+| `fh.readViewAt(offset, length?, options?)` | `READ_FIXED` *(1-SQE)* | Zero-copy positional read on `UringFileHandle` returning a disposable `UringBufferLease` |
+| `UringBufferLease` | *(Class)* | Disposable lease (`view`, `buffer`, `bytesRead`, `zeroCopy`, `release()`, `[Symbol.dispose]()`) |
 | `readv(path, buffers, position?, options?)` | `OPENAT_DIRECT` ➔ `READV` ➔ `CLOSE_DIRECT` *(`IOSQE_IO_LINK`)* | Vectored scatter read into multiple buffers |
 | `writev(path, buffers, position?, options?)` | `OPENAT_DIRECT` ➔ `WRITEV` ➔ `CLOSE_DIRECT` *(`IOSQE_IO_LINK`)* | Vectored gather write from multiple buffers |
 | `fallocate(path, offset, length, mode?, options?)` | `OPENAT_DIRECT` ➔ `FALLOCATE` ➔ `CLOSE_DIRECT` *(`IOSQE_IO_LINK`)* | Direct disk space pre-allocation |
@@ -265,11 +276,11 @@ await rm('/srv/workspace/tmp-dir', { recursive: true, force: true });
 | `readFileBeneath` / `writeFileBeneath` / `statBeneath` / `lstatBeneath` | `OPENAT2` + `READ`/`WRITE`/`STATX` | Confined single-call read, write, stat, and lstat with zero `realpath` TOCTOU |
 | `statFiles(paths, options?)` / `lstatFiles(paths, options?)` | 4-Shard `STATX` *(+ `OPENAT2` when `beneath`)* | Batch-stats thousands of paths into `UringStats` (`{ bigint, throwOnError, beneath }`) |
 | `readdir(path, options?)` | 4-Shard `SYS_getdents64` + `STATX` | Lists directory entries (`{ withFileTypes, recursive, stat, bigint, encoding: 'buffer' }`) |
-| `truncate`, `readlink`, `realpath`, `chmod`, `chown`, `lchown`, `utimes`, `lutimes`, `mkdtemp` | Off-`libuv` Shard Pool | Full `node:fs/promises` POSIX surface isolated from `libuv`'s 4-thread pool |
+| `truncate`, `readlink`, `realpath`, `chmod`, `chown`, `lchown`, `utimes`, `lutimes`, `mkdtemp` | Off-`libuv` Shard Pool *(+ 1-SQE `FTRUNCATE` on `fh.truncate()` for Linux 6.9+)* | Full `node:fs/promises` POSIX surface isolated from `libuv`'s 4-thread pool |
 | `rm(path, options?)` | 4-Shard `SYS_getdents64` + Batched `UNLINKAT` | Removes files/trees (`{ recursive, force, maxRetries, retryDelay }`) without symlink traversal |
 | `setOptimisticReadSize(bytes)` | *(Configuration)* | Sets default optimistic read buffer size in bytes (`0` disables) |
 
-> **Node.js Compatibility:** `uring-fs` compiles against stable `NAPI_VERSION=8` (`engines.node >= 18.0.0`) with zero breaking changes in `v1.5.0`, while CI officially tests active LTS releases (`Node 22.x` and `24.x`).
+> **Node.js Compatibility & `v1.6.0` Quality Gates:** `uring-fs` compiles against stable `NAPI_VERSION=8` (`engines.node >= 18.0.0`) with zero breaking changes in `v1.6.0`, while CI tests active LTS releases (`Node 22.x` and `24.x`) on Linux `io_uring` and `macOS`/`Linux` stub fallbacks. Every `v1.6.0` build enforces `82/82` CJS/ESM/TS export parity, `44` C++ files `<= 358` lines (`-Werror`), `24` `lib/*.js` modules `<= 349` lines, **94** tests (`95.95%` lines / `91.54%` branches / `92.69%` functions coverage), Full RELRO (`BIND_NOW`), and static `liburing.a` linkage.
 
 ---
 
@@ -287,6 +298,11 @@ setOptimisticReadSize(65536);              // 64 KB
 
 // Or override per readFile call:
 const data = await readFile('medium-asset.bin', { optimisticReadSize: 262144 });
+
+// Tune Registered Fixed Buffers (default: 'lazy', 64 slots x 64 KB, opportunistic READ_FIXED <= 4096 B)
+configure({ fixedBuffers: 'eager', fixedBufferSlots: 64, fixedReadMaxBytes: 4096 });
+// Disable fixed-buffer registration (defers unregister cleanly if leases are still held)
+configure({ fixedBuffers: false });
 
 // 1. Default: Fallback to node:fs/promises
 configure({ fallback: 'fs' });

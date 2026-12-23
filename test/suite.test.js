@@ -565,9 +565,9 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
       assert.equal(initialRead, 'worker-recovery-payload');
       assert.equal(pool.workers.length, 2);
 
-      // 1. Simulate an abrupt worker crash while a request is in-flight on workers[1]:
-      const inFlightCrashPromise = pool.exec('readFile', [crashTestFile, 'utf8'], 'utf8');
-      const crashRejection = assert.rejects(inFlightCrashPromise, {
+      // 1. Simulate an abrupt worker crash while requests are in-flight across workers:
+      const crashPromises = Array.from({ length: 16 }, () => pool.exec('readFile', [crashTestFile, 'utf8'], 'utf8'));
+      const crashRejection = assert.rejects(Promise.all(crashPromises), {
         code: 'ERR_WORKER_EXITED',
       });
       pool.workers[1].worker.terminate();
@@ -2412,35 +2412,57 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
     const expectedFiles = [
       'src/addon.cc',
       'src/internal/uring_compat.hpp',
+      'src/internal/ring_init_restrictions.hpp',
       'src/internal/ring_types.hpp',
       'src/internal/ring_tables.hpp',
       'src/internal/shard_slab.hpp',
       'src/internal/shard_fallbacks.hpp',
-      'src/internal/shard_ops.hpp',
+      'src/internal/shard_read_ops.hpp',
+      'src/internal/shard_write_ops.hpp',
+      'src/internal/tree_mutation_ops.hpp',
       'src/internal/sharded_ring_pool.hpp',
       'src/internal/ring_state.hpp',
+      'src/internal/io_request_lifecycle.hpp',
       'src/internal/ring_lifecycle.hpp',
       'src/internal/sqe_prep.hpp',
+      'src/internal/linked_sqe_chains.hpp',
       'src/internal/scheduler.hpp',
-      'src/internal/completions_linked.hpp',
+      'src/internal/completions_linked_core.hpp',
+      'src/internal/completions_linked_read.hpp',
+      'src/internal/completions_copy.hpp',
       'src/internal/completions_unlinked_read.hpp',
       'src/internal/completions_stages.hpp',
       'src/internal/ring_loop.hpp',
+      'src/internal/io_request_builder.hpp',
       'src/internal/napi_ops_path.hpp',
       'src/internal/napi_ops_batch.hpp',
       'src/internal/napi_ops_handle.hpp',
+      'src/internal/napi_ops_control.hpp',
       'index.js',
       'lib/libc.js',
       'lib/constants.js',
       'lib/stats.js',
+      'lib/dirent.js',
+      'lib/errors.js',
+      'lib/options.js',
       'lib/validators.js',
       'lib/worker_fallback.js',
       'lib/worker_script.js',
+      'lib/native_loader.js',
+      'lib/backend_config.js',
       'lib/backend.js',
+      'lib/microtask_batcher.js',
+      'lib/beneath_resolver.js',
+      'lib/file_handle_ops.js',
       'lib/file_handle.js',
+      'lib/ops_zerocopy.js',
       'lib/ops_read.js',
       'lib/ops_write.js',
       'lib/ops_meta.js',
+      'lib/ops_batch.js',
+      'lib/ops_beneath.js',
+      'lib/ops_dir.js',
+      'lib/ops_posix.js',
     ];
     for (const rel of expectedFiles) {
       assert.ok(packOutput.includes(rel), `Expected ${rel} in npm pack --dry-run output`);
@@ -3325,7 +3347,7 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
     const probe = uringFs.probeRingRestriction();
     if (uringFs.isUringSupported()) {
       assert.equal(stats.restrictionsSupported, true);
-      assert.equal(stats.allowedOpcodesCount, 22);
+      assert.equal(stats.allowedOpcodesCount, stats.ftruncateSupported ? 23 : 22);
       assert.ok(stats.cqSize >= stats.queueDepth, `Expected cqSize (${stats.cqSize}) >= queueDepth (${stats.queueDepth})`);
       assert.equal(stats.cqSize, stats.queueDepth * 4);
       assert.deepEqual(probe, { restricted: true, blockedSocketErrno: -13 });
@@ -3348,6 +3370,13 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
       queueDepth: stats.queueDepth,
       cqSize: stats.cqSize,
       optimisticReadSize: stats.optimisticReadSize,
+      shardPoolAttachedWq: stats.shardPoolAttachedWq,
+      ftruncateSupported: stats.ftruncateSupported,
+      fixedBuffersMode: stats.fixedBuffersMode,
+      fixedBuffersRegistered: stats.fixedBuffersRegistered,
+      fixedBufferSlots: stats.fixedBufferSlots,
+      fixedBuffersInUse: stats.fixedBuffersInUse,
+      fixedReadMaxBytes: stats.fixedReadMaxBytes,
     });
 
     const esm = await import('../index.mjs');
@@ -3376,7 +3405,7 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
         const stOn = uringFs.getRingStats();
         assert.equal(stOn.restrictionsSupported, true);
         assert.equal(uringFs.getRingStatus().restrictionsSupported, true);
-        assert.equal(stOn.allowedOpcodesCount, 22);
+        assert.equal(stOn.allowedOpcodesCount, stOn.ftruncateSupported ? 23 : 22);
         assert.equal(stOn.directFdsSupported, true);
         assert.deepEqual(uringFs.probeRingRestriction(), { restricted: true, blockedSocketErrno: -13 });
       }
@@ -3816,6 +3845,7 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
     // Error propagation in readFiles & writeFiles
     await assert.rejects(() => uringFs.readFiles([pubFiles[0], missingBatch]), { code: 'ENOENT' });
     await assert.rejects(() => uringFs.writeFiles([[pubFiles[0], 'x'], [batchDir, 'y']]), { code: 'EISDIR' });
+    await uringFs.writeFiles([[pubFiles[0], 'x']]);
 
     // Fallback modes ('fs', 'worker')
     const fsReadBatch = await uringFs.readFiles(pubFiles.slice(0, 2), { encoding: 'utf8', fallback: 'fs' });

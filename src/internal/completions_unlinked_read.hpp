@@ -13,21 +13,6 @@ static inline void CloseRequestDescriptor(IORequest* req) {
     }
 }
 
-static inline void FailAndCloseCopy(
-    IORequest* req,
-    int err,
-    std::vector<IORequest*>& finished_requests
-) {
-    req->saved_errno = err;
-    req->failed_syscall = "copyfile";
-    CloseCopyPipes(req);
-    EnqueueAsyncClose(req->ctx, req->fd);
-    EnqueueAsyncClose(req->ctx, req->dest_fd);
-    req->fd = -1;
-    req->dest_fd = -1;
-    finished_requests.push_back(req);
-}
-
 static inline bool AdvanceBatchSlice(IORequest* req) {
     auto& s = req->batch_slices[req->current_slice_idx];
     size_t alloc_sz = s.size > 0 ? s.size : 1;
@@ -50,11 +35,7 @@ static inline bool AdvanceBatchSlice(IORequest* req) {
     return true;
 }
 
-static inline void HandleUnlinkedOpen(
-    IORequest* req,
-    int res,
-    std::vector<IORequest*>& finished_requests
-) {
+static inline void HandleUnlinkedOpen(IORequest* req, int res, std::vector<IORequest*>& finished_requests) {
     if (res < 0) {
         req->saved_errno = -res;
         req->failed_syscall = (req->op == OP_COPY_FILE) ? "copyfile" : "open";
@@ -96,6 +77,7 @@ static inline void HandleUnlinkedOpen(
             ScheduleStage(req);
             break;
         case OP_READ_AT:
+        case OP_READ_VIEW:
             if (req->buffer == nullptr) {
                 if (!AllocateReadBuffer(req)) {
                     req->saved_errno = ENOMEM;
@@ -141,37 +123,71 @@ static inline void HandleUnlinkedOpen(
                 }
             }
             break;
-        case OP_READV:
-            req->stage = STAGE_READV;
-            ScheduleStage(req);
-            break;
-        case OP_WRITEV:
-            req->stage = (req->writev_completed && req->flush_after_write) ? STAGE_FSYNC : STAGE_WRITEV;
-            ScheduleStage(req);
-            break;
-        case OP_FALLOCATE:
-            req->stage = STAGE_FALLOCATE;
-            ScheduleStage(req);
-            break;
-        case OP_FADVISE:
-            req->stage = STAGE_FADVISE;
-            ScheduleStage(req);
-            break;
+        case OP_READV:    req->stage = STAGE_READV; ScheduleStage(req); break;
+        case OP_WRITEV:   req->stage = (req->writev_completed && req->flush_after_write) ? STAGE_FSYNC : STAGE_WRITEV; ScheduleStage(req); break;
+        case OP_FALLOCATE: req->stage = STAGE_FALLOCATE; ScheduleStage(req); break;
+        case OP_FADVISE:  req->stage = STAGE_FADVISE; ScheduleStage(req); break;
         case OP_STAT:
-        case OP_LSTAT:
-            req->stage = STAGE_STATX;
-            ScheduleStage(req);
-            break;
+        case OP_LSTAT:    req->stage = STAGE_STATX; ScheduleStage(req); break;
         default:
             break;
     }
 }
 
-static inline void HandleUnlinkedStatx(
-    IORequest* req,
-    int res,
-    std::vector<IORequest*>& finished_requests
-) {
+static inline void FailAndCloseRequest(IORequest* req, int err, const char* syscall, std::vector<IORequest*>& finished_requests) {
+    req->saved_errno = err;
+    req->failed_syscall = syscall;
+    CloseRequestDescriptor(req);
+    finished_requests.push_back(req);
+}
+
+static inline void HandleUnlinkedReadFileStatx(IORequest* req, int res, std::vector<IORequest*>& finished_requests) {
+    if (res < 0) {
+        FailAndCloseRequest(req, -res, "fstat", finished_requests);
+        return;
+    }
+    if (S_ISDIR(req->stx.stx_mode)) {
+        FailAndCloseRequest(req, EISDIR, "read", finished_requests);
+        return;
+    }
+    size_t total_size = static_cast<size_t>(req->stx.stx_size);
+    if (req->buffer != nullptr && req->offset > 0) {
+        if (total_size <= req->offset) {
+            req->size = req->offset;
+            CloseRequestDescriptor(req);
+            finished_requests.push_back(req);
+            return;
+        }
+        char* new_buf = static_cast<char*>(std::realloc(req->buffer, total_size));
+        if (!new_buf) {
+            FailAndCloseRequest(req, ENOMEM, "read", finished_requests);
+            return;
+        }
+        req->buffer = new_buf;
+        req->buffer_capacity = total_size;
+        req->size = total_size;
+        req->stage = (req->direct_slot >= 0) ? STAGE_READ_DIRECT_PAIR2 : STAGE_READ;
+        ScheduleStage(req);
+        return;
+    }
+    req->size = total_size;
+    if (req->size == 0) {
+        CloseRequestDescriptor(req);
+        finished_requests.push_back(req);
+        return;
+    }
+    req->buffer = static_cast<char*>(std::malloc(req->size));
+    if (!req->buffer) {
+        FailAndCloseRequest(req, ENOMEM, "read", finished_requests);
+        return;
+    }
+    req->buffer_capacity = req->size;
+    req->offset = 0;
+    req->stage = STAGE_READ;
+    ScheduleStage(req);
+}
+
+static inline void HandleUnlinkedStatx(IORequest* req, int res, std::vector<IORequest*>& finished_requests) {
     if (req->op == OP_STAT || req->op == OP_LSTAT || req->op == OP_FH_STAT) {
         if (res < 0) {
             req->saved_errno = -res;
@@ -197,83 +213,23 @@ static inline void HandleUnlinkedStatx(
     }
     if (req->op == OP_COPY_FILE) {
         if (res < 0) {
-            req->saved_errno = -res;
-            req->failed_syscall = "copyfile";
-            CloseRequestDescriptor(req);
-            finished_requests.push_back(req);
-        } else if (S_ISDIR(req->stx.stx_mode)) {
-            req->saved_errno = EISDIR;
-            req->failed_syscall = "copyfile";
-            CloseRequestDescriptor(req);
-            finished_requests.push_back(req);
-        } else {
-            req->size = static_cast<size_t>(req->stx.stx_size);
-            req->mode = req->stx.stx_mode & 0777;
-            req->stage = STAGE_OPEN_DEST;
-            ScheduleStage(req);
+            FailAndCloseRequest(req, -res, "copyfile", finished_requests);
+            return;
         }
+        if (S_ISDIR(req->stx.stx_mode)) {
+            FailAndCloseRequest(req, EISDIR, "copyfile", finished_requests);
+            return;
+        }
+        req->size = static_cast<size_t>(req->stx.stx_size);
+        req->mode = req->stx.stx_mode & 0777;
+        req->stage = STAGE_OPEN_DEST;
+        ScheduleStage(req);
         return;
     }
-
-    // OP_READ_FILE statx completion (either after optimistic read overflow or classic fallback)
-    if (res < 0) {
-        req->saved_errno = -res;
-        req->failed_syscall = "fstat";
-        CloseRequestDescriptor(req);
-        finished_requests.push_back(req);
-    } else if (S_ISDIR(req->stx.stx_mode)) {
-        req->saved_errno = EISDIR;
-        req->failed_syscall = "read";
-        CloseRequestDescriptor(req);
-        finished_requests.push_back(req);
-    } else if (req->buffer != nullptr && req->offset > 0) {
-        size_t total_size = static_cast<size_t>(req->stx.stx_size);
-        if (total_size <= req->offset) {
-            req->size = req->offset;
-            CloseRequestDescriptor(req);
-            finished_requests.push_back(req);
-        } else {
-            char* new_buf = static_cast<char*>(std::realloc(req->buffer, total_size));
-            if (!new_buf) {
-                req->saved_errno = ENOMEM;
-                req->failed_syscall = "read";
-                CloseRequestDescriptor(req);
-                finished_requests.push_back(req);
-            } else {
-                req->buffer = new_buf;
-                req->buffer_capacity = total_size;
-                req->size = total_size;
-                req->stage = (req->direct_slot >= 0) ? STAGE_READ_DIRECT_PAIR2 : STAGE_READ;
-                ScheduleStage(req);
-            }
-        }
-    } else {
-        req->size = static_cast<size_t>(req->stx.stx_size);
-        if (req->size == 0) {
-            CloseRequestDescriptor(req);
-            finished_requests.push_back(req);
-        } else {
-            req->buffer = static_cast<char*>(std::malloc(req->size));
-            if (!req->buffer) {
-                req->saved_errno = ENOMEM;
-                req->failed_syscall = "read";
-                CloseRequestDescriptor(req);
-                finished_requests.push_back(req);
-            } else {
-                req->buffer_capacity = req->size;
-                req->offset = 0;
-                req->stage = STAGE_READ;
-                ScheduleStage(req);
-            }
-        }
-    }
+    HandleUnlinkedReadFileStatx(req, res, finished_requests);
 }
 
-static inline void HandleUnlinkedRead(
-    IORequest* req,
-    int res,
-    std::vector<IORequest*>& finished_requests
-) {
+static inline void HandleUnlinkedRead(IORequest* req, int res, std::vector<IORequest*>& finished_requests) {
     if (res < 0) {
         if (-res == EINTR || -res == EAGAIN) {
             ScheduleStage(req);
@@ -281,7 +237,7 @@ static inline void HandleUnlinkedRead(
         }
         req->saved_errno = -res;
         req->failed_syscall = (req->op == OP_COPY_FILE) ? "copyfile" : "read";
-        if (req->op != OP_FH_READ && req->op != OP_FH_READ_AT) {
+        if (req->op != OP_FH_READ && req->op != OP_FH_READ_AT && req->op != OP_FH_READ_VIEW_AT) {
             CloseRequestDescriptor(req);
         }
         if (req->dest_fd >= 0) {
@@ -297,7 +253,7 @@ static inline void HandleUnlinkedRead(
         finished_requests.push_back(req);
         return;
     }
-    if (req->op == OP_FH_READ_AT) {
+    if (req->op == OP_FH_READ_AT || req->op == OP_FH_READ_VIEW_AT) {
         if (req->size == 0) {
             finished_requests.push_back(req);
             return;

@@ -69,6 +69,24 @@ Napi::Value IsShardPoolAvailable(const Napi::CallbackInfo& info) {
     return Napi::Boolean::New(info.Env(), false);
 }
 
+Napi::Value ReleaseFixedBufferSlot(const Napi::CallbackInfo& info) {
+    return Napi::Boolean::New(info.Env(), false);
+}
+
+Napi::Value ConfigureFixedBuffers(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    Napi::Object out = Napi::Object::New(env);
+    out.Set("mode", Napi::String::New(env, "disabled"));
+    out.Set("registered", Napi::Boolean::New(env, false));
+    out.Set("slots", Napi::Number::New(env, 0));
+    out.Set("fixedReadMaxBytes", Napi::Number::New(env, 0));
+    return out;
+}
+
+Napi::Value GetFixedBufferBackingBuffer(const Napi::CallbackInfo& info) {
+    return info.Env().Null();
+}
+
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("isSupported", Napi::Function::New(env, IsSupported));
     exports.Set("getUnsupportedReason", Napi::Function::New(env, GetUnsupportedReason));
@@ -79,6 +97,9 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("probeDisallowedOpcode", Napi::Function::New(env, ProbeDisallowedOpcode));
     exports.Set("setRestrictionsConfig", Napi::Function::New(env, SetRestrictionsConfig));
     exports.Set("isShardPoolAvailable", Napi::Function::New(env, IsShardPoolAvailable));
+    exports.Set("releaseFixedBufferSlot", Napi::Function::New(env, ReleaseFixedBufferSlot));
+    exports.Set("configureFixedBuffers", Napi::Function::New(env, ConfigureFixedBuffers));
+    exports.Set("getFixedBufferBackingBuffer", Napi::Function::New(env, GetFixedBufferBackingBuffer));
     return exports;
 }
 

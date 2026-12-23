@@ -68,9 +68,7 @@ static void EnqueueAsyncCloseDirect(RingContext* ctx, int slot) {
     if (slot < 0) return;
     if (!ctx || !ctx->ring_supported || ctx->in_flight_sqes >= ctx->stats.queue_depth) {
         if (ctx && ctx->ring_supported) {
-            int empty_fd = -1;
-            io_uring_register_files_update(&ctx->ring, static_cast<unsigned>(slot), &empty_fd, 1);
-            ctx->direct_slots.Free(slot);
+            ctx->direct_slots.UnregisterAndFree(&ctx->ring, slot);
         }
         return;
     }
@@ -88,9 +86,7 @@ static void EnqueueAsyncCloseDirect(RingContext* ctx, int slot) {
         ctx->stats.total_sqes_prepared++;
         ArmPrepareHookIfNeeded(ctx);
     } else {
-        int empty_fd = -1;
-        io_uring_register_files_update(&ctx->ring, static_cast<unsigned>(slot), &empty_fd, 1);
-        ctx->direct_slots.Free(slot);
+        ctx->direct_slots.UnregisterAndFree(&ctx->ring, slot);
     }
 }
 
@@ -155,10 +151,13 @@ static bool ReinitIdleRing(RingContext* ctx, bool is_credential_reset = false) {
     }
 
     if (ctx->active_requests > 0 || ctx->in_flight_sqes > 0 || ctx->direct_slots.AnyInUse() ||
+        ctx->fixed_buffers.AnyInUse() ||
         (ctx->shard_pool && ctx->shard_pool->HasActiveWork())) {
         return false;
     }
 
+    bool was_fixed_registered = ctx->fixed_buffers.registered;
+    ctx->fixed_buffers.UnregisterIdle(&ctx->ring, ctx->napi_env_raw);
     ClosePollHandle(ctx);
     io_uring_queue_exit(&ctx->ring);
 
@@ -170,7 +169,9 @@ static bool ReinitIdleRing(RingContext* ctx, bool is_credential_reset = false) {
         ctx->direct_slots.Reset();
         ctx->TeardownShardPool();
         if (is_credential_reset) {
-            ctx->unsupported_reason = std::string("Failed to reinitialize io_uring after UID/GID change: ") + uv_strerror(ret);
+            ctx->unsupported_reason = "Failed to reinitialize io_uring after UID/GID change: " + FormatUvErrorMessage(ret);
+        } else {
+            ctx->unsupported_reason = "Failed to reinitialize io_uring: " + FormatUvErrorMessage(ret);
         }
         return false;
     }
@@ -182,7 +183,14 @@ static bool ReinitIdleRing(RingContext* ctx, bool is_credential_reset = false) {
     }
 
     InitPollHandle(ctx);
-    if (ctx->shard_pool && !ctx->shard_pool->ReinitRings(ctx->restrictions_enabled_config, ctx->ring_restrictions_supported)) {
+    if (ctx->fixed_buffers.mode == FixedBuffersMode::Eager ||
+        (was_fixed_registered && ctx->fixed_buffers.mode != FixedBuffersMode::Disabled)) {
+        ctx->fixed_buffers.EnsureRegistered(&ctx->ring, ctx->napi_env_raw);
+    }
+    if (ctx->shard_pool && !ctx->shard_pool->ReinitRings(
+            ctx->restrictions_enabled_config,
+            ctx->ring_restrictions_supported,
+            ctx->ring_supported ? ctx->ring.ring_fd : -1)) {
         ctx->TeardownShardPool();
     }
     return true;
