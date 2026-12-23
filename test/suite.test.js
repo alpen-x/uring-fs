@@ -565,9 +565,9 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
       assert.equal(initialRead, 'worker-recovery-payload');
       assert.equal(pool.workers.length, 2);
 
-      // 1. Simulate an abrupt worker crash while a request is in-flight on workers[1]:
-      const inFlightCrashPromise = pool.exec('readFile', [crashTestFile, 'utf8'], 'utf8');
-      const crashRejection = assert.rejects(inFlightCrashPromise, {
+      // 1. Simulate an abrupt worker crash while requests are in-flight across workers:
+      const crashPromises = Array.from({ length: 16 }, () => pool.exec('readFile', [crashTestFile, 'utf8'], 'utf8'));
+      const crashRejection = assert.rejects(Promise.all(crashPromises), {
         code: 'ERR_WORKER_EXITED',
       });
       pool.workers[1].worker.terminate();

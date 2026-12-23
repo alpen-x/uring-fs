@@ -951,7 +951,7 @@ describe('v1.6.0 Features & Stage 1/2 Regressions', () => {
 
       const clampedFh = await uringFs.openBeneath(r14Dir, '../sub', 'r', 0o666, { resolve: uringFs.RESOLVE_IN_ROOT });
       try {
-        assert.equal(clampedFh.path, subDir);
+        assert.equal(await fs.realpath(clampedFh.path), await fs.realpath(subDir));
       } finally {
         await clampedFh.close();
       }
