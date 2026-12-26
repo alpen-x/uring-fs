@@ -56,7 +56,7 @@ inline IORequest::~IORequest() {
     prev_live = nullptr;
     next_live = nullptr;
 
-    if (fixed_slot >= 0 && ctx != nullptr) {
+    if (owns_fixed_lease && fixed_slot >= 0 && ctx != nullptr) {
         ctx->fixed_buffers.ReleaseAndDrainIdle(
             fixed_lease_id, &ctx->ring, ctx->ring_supported, ctx->napi_env_raw
         );

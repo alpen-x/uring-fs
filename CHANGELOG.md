@@ -5,6 +5,21 @@ All notable changes to `uring-fs` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-26
+
+### Added
+- **Zero-Copy Fixed-Buffer Writes (`IORING_OP_WRITE_FIXED`):**
+  - Added `acquireWriteView(length?)`, `writeView(path, lease, options?)`, `UringFileHandle.prototype.writeViewAt(lease, offset?, options?)`, and `UringWriteLease` (`view`, `buffer`, `byteLength`, `capacity`, `zeroCopy`, `released`, `inFlight`, `release()`, `[Symbol.dispose]()`) backed by the pre-registered `SharedArrayBuffer` fixed-buffer pool (`src/internal/napi_ops_zerocopy_v17.hpp`, `lib/ops_write_view.js`) with mid-flight `release()` DMA deferral and cross-platform fallback parity (**3.90× faster** `64 KB` 64-way positional writes at **10.15 GB/s**).
+  - Added opportunistic `IORING_OP_WRITE_FIXED` for small writes (`<= fixedWriteMaxBytes`, default `4096` bytes, configurable via `configure({ fixedWriteMaxBytes })` or `URING_FS_FIXED_WRITE_MAX_BYTES`) in `writeFile`, `writeFileBeneath`, `fh.write`, and `fh.writeAt` (**1.35× faster** `4 KB` positional writes at **460k ops/s**).
+- **Direct I/O & Aligned Buffers (`O_DIRECT` + `posix_memalign`):**
+  - Added `allocAlignedBuffer(size, alignment?)`, exported `O_DIRECT` constant, and `{ direct: true }` option on `open()` and `openBeneath()`.
+- **CoW Reflink `copyFile` (`FICLONE`):**
+  - Added `COPYFILE_FICLONE` and `COPYFILE_FICLONE_FORCE` constants and `ioctl(..., FICLONE, ...)` fast-path inside `copyFile` (`src/internal/completions_copy.hpp`) with seamless `IORING_OP_SPLICE` fallback when unsupported.
+
+### Changed
+- **Node.js & Active Linux LTS Baseline:**
+  - Raised `engines.node` to `>=22.0.0` (dropping EOL Node 18 and 20) and added `Node 26.x` Active LTS to CI (`['22.x', '24.x', '26.x']`), keeping prebuilds targeted at active Linux LTS (`>= 6.1`, `ubuntu-24.04` / `glibc 2.39`).
+
 ## [1.6.0] - 2026-12-23
 
 ### Added

@@ -80,10 +80,19 @@ Napi::Value ConfigureFixedBuffers(const Napi::CallbackInfo& info) {
     out.Set("registered", Napi::Boolean::New(env, false));
     out.Set("slots", Napi::Number::New(env, 0));
     out.Set("fixedReadMaxBytes", Napi::Number::New(env, 0));
+    out.Set("fixedWriteMaxBytes", Napi::Number::New(env, 0));
     return out;
 }
 
 Napi::Value GetFixedBufferBackingBuffer(const Napi::CallbackInfo& info) {
+    return info.Env().Null();
+}
+
+Napi::Value AcquireFixedBufferSlot(const Napi::CallbackInfo& info) {
+    return info.Env().Null();
+}
+
+Napi::Value AllocAlignedBuffer(const Napi::CallbackInfo& info) {
     return info.Env().Null();
 }
 
@@ -100,6 +109,8 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("releaseFixedBufferSlot", Napi::Function::New(env, ReleaseFixedBufferSlot));
     exports.Set("configureFixedBuffers", Napi::Function::New(env, ConfigureFixedBuffers));
     exports.Set("getFixedBufferBackingBuffer", Napi::Function::New(env, GetFixedBufferBackingBuffer));
+    exports.Set("acquireFixedBufferSlot", Napi::Function::New(env, AcquireFixedBufferSlot));
+    exports.Set("allocAlignedBuffer", Napi::Function::New(env, AllocAlignedBuffer));
     return exports;
 }
 

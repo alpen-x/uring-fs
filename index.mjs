@@ -5,6 +5,9 @@ export const {
   readFiles,
   readAt,
   readView,
+  acquireWriteView,
+  writeView,
+  allocAlignedBuffer,
   readBatchAt,
   readv,
   writev,
@@ -13,6 +16,7 @@ export const {
   open,
   UringFileHandle,
   UringBufferLease,
+  UringWriteLease,
   FALLOC_FL_KEEP_SIZE,
   FALLOC_FL_PUNCH_HOLE,
   FALLOC_FL_COLLAPSE_RANGE,
@@ -82,6 +86,9 @@ export const {
   W_OK,
   X_OK,
   COPYFILE_EXCL,
+  COPYFILE_FICLONE,
+  COPYFILE_FICLONE_FORCE,
+  O_DIRECT,
   detectLibc,
 } = cjsModule;
 

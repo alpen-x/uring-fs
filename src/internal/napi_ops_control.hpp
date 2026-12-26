@@ -142,6 +142,7 @@ static Napi::Value GetRingStats(const Napi::CallbackInfo& info) {
     obj.Set("fixedBufferSlots", Napi::Number::New(env, static_cast<double>(ctx->fixed_buffers.slot_count)));
     obj.Set("fixedBuffersInUse", Napi::Number::New(env, static_cast<double>(ctx->fixed_buffers.in_use)));
     obj.Set("fixedReadMaxBytes", Napi::Number::New(env, static_cast<double>(ctx->fixed_buffers.fixed_read_max_bytes)));
+    obj.Set("fixedWriteMaxBytes", Napi::Number::New(env, static_cast<double>(ctx->fixed_buffers.fixed_write_max_bytes)));
     return obj;
 }
 
@@ -191,6 +192,12 @@ static Napi::Value ConfigureFixedBuffers(const Napi::CallbackInfo& info) {
         if (mb > static_cast<int64_t>(FIXED_BUFFER_SLOT_SIZE)) mb = static_cast<int64_t>(FIXED_BUFFER_SLOT_SIZE);
         ctx->fixed_buffers.fixed_read_max_bytes = static_cast<size_t>(mb);
     }
+    if (info.Length() >= 4 && info[3].IsNumber()) {
+        int64_t wmb = 0;
+        if (!ParseSafeInt64Arg(env, info[3], "fixedWriteMaxBytes", &wmb)) return env.Null();
+        if (wmb > static_cast<int64_t>(FIXED_BUFFER_SLOT_SIZE)) wmb = static_cast<int64_t>(FIXED_BUFFER_SLOT_SIZE);
+        ctx->fixed_buffers.fixed_write_max_bytes = static_cast<size_t>(wmb);
+    }
 
     if (ctx->ring_supported) {
         if (ctx->fixed_buffers.mode == FixedBuffersMode::Disabled) {
@@ -211,6 +218,7 @@ static Napi::Value ConfigureFixedBuffers(const Napi::CallbackInfo& info) {
     out.Set("registered", Napi::Boolean::New(env, ctx->fixed_buffers.registered));
     out.Set("slots", Napi::Number::New(env, static_cast<double>(ctx->fixed_buffers.slot_count)));
     out.Set("fixedReadMaxBytes", Napi::Number::New(env, static_cast<double>(ctx->fixed_buffers.fixed_read_max_bytes)));
+    out.Set("fixedWriteMaxBytes", Napi::Number::New(env, static_cast<double>(ctx->fixed_buffers.fixed_write_max_bytes)));
     return out;
 }
 

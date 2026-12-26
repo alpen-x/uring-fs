@@ -33,6 +33,9 @@ const {
   W_OK,
   X_OK,
   COPYFILE_EXCL,
+  COPYFILE_FICLONE,
+  COPYFILE_FICLONE_FORCE,
+  O_DIRECT,
 } = require('./lib/constants');
 const {
   configure,
@@ -47,6 +50,12 @@ const {
 } = require('./lib/backend');
 const { UringFileHandle } = require('./lib/file_handle');
 const { UringBufferLease, readView } = require('./lib/ops_zerocopy');
+const {
+  UringWriteLease,
+  acquireWriteView,
+  writeView,
+  allocAlignedBuffer,
+} = require('./lib/ops_write_view');
 const {
   readFile,
   readAt,
@@ -109,7 +118,11 @@ module.exports = {
   open,
   UringFileHandle,
   UringBufferLease,
+  UringWriteLease,
   readView,
+  acquireWriteView,
+  writeView,
+  allocAlignedBuffer,
   readBatchAt,
   readv,
   writev,
@@ -188,4 +201,7 @@ module.exports = {
   W_OK,
   X_OK,
   COPYFILE_EXCL,
+  COPYFILE_FICLONE,
+  COPYFILE_FICLONE_FORCE,
+  O_DIRECT,
 };

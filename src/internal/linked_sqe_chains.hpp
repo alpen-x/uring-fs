@@ -87,7 +87,11 @@ static LinkSchedResult TryScheduleLinkedWrite(IORequest* req) {
     uint32_t idx = 1;
     if (req->size > 0) {
         uint64_t write_offset = (req->open_flags & O_APPEND) ? static_cast<uint64_t>(-1) : 0;
-        io_uring_prep_write(sqes[idx], req->direct_slot, req->write_ptr, static_cast<unsigned>(req->size), write_offset);
+        if (req->fixed_slot >= 0) {
+            io_uring_prep_write_fixed(sqes[idx], req->direct_slot, req->write_ptr, static_cast<unsigned>(req->size), write_offset, req->fixed_slot);
+        } else {
+            io_uring_prep_write(sqes[idx], req->direct_slot, req->write_ptr, static_cast<unsigned>(req->size), write_offset);
+        }
         sqes[idx]->flags |= IOSQE_FIXED_FILE | IOSQE_IO_HARDLINK;
         idx++;
     }

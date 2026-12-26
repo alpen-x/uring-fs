@@ -3377,6 +3377,7 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
       fixedBufferSlots: stats.fixedBufferSlots,
       fixedBuffersInUse: stats.fixedBuffersInUse,
       fixedReadMaxBytes: stats.fixedReadMaxBytes,
+      fixedWriteMaxBytes: stats.fixedWriteMaxBytes,
     });
 
     const esm = await import('../index.mjs');
