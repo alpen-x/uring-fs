@@ -280,7 +280,7 @@ configure({ fixedBuffers: 'lazy', fixedBufferSlots: 64, fixedReadMaxBytes: 4096 
 | `rm(path, options?)` | 4-Shard `SYS_getdents64` + Batched `UNLINKAT` | Removes files/trees (`{ recursive, force, maxRetries, retryDelay }`) without symlink traversal |
 | `setOptimisticReadSize(bytes)` | *(Configuration)* | Sets default optimistic read buffer size in bytes (`0` disables) |
 
-> **Node.js Compatibility & `v1.6.0` Quality Gates:** `uring-fs` compiles against stable `NAPI_VERSION=8` (`engines.node >= 18.0.0`) with zero breaking changes in `v1.6.0`, while CI tests active LTS releases (`Node 22.x` and `24.x`) on Linux `io_uring` and `macOS`/`Linux` stub fallbacks. Every `v1.6.0` build enforces `82/82` CJS/ESM/TS export parity, `44` C++ files `<= 358` lines (`-Werror`), `24` `lib/*.js` modules `<= 349` lines, **94** tests (`95.95%` lines / `91.54%` branches / `92.69%` functions coverage), Full RELRO (`BIND_NOW`), and static `liburing.a` linkage.
+> **Node.js & Linux LTS Compatibility (`v1.6.0`):** `uring-fs` compiles against stable `NAPI_VERSION=8` (`engines.node >= 22.0.0`), while CI tests active LTS releases (`Node 22.x`, `24.x`, and `26.x`) on Linux `io_uring` and `macOS`/`Linux` stub fallbacks. Prebuilt `glibc` binaries target active Linux LTS `>= 6.1` (`ubuntu-24.04` / `glibc 2.39`), with automatic `node-gyp` source-build compatibility for vendor-backported `5.10`/`5.15` enterprise hosts. Every `v1.6.0` build enforces `82/82` CJS/ESM/TS export parity, `44` C++ files `<= 358` lines (`-Werror`), `24` `lib/*.js` modules `<= 349` lines, **94** tests (`95.95%` lines / `91.54%` branches / `92.69%` functions coverage), Full RELRO (`BIND_NOW`), and static `liburing.a` linkage.
 
 ---
 

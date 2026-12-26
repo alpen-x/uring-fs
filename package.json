@@ -64,7 +64,7 @@
   "author": "Alberto Pena <alpenx.dev@gmail.com> (https://github.com/alpen-x)",
   "license": "MIT",
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.0.0"
   },
   "dependencies": {
     "node-addon-api": "^8.7.0"
