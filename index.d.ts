@@ -1020,6 +1020,9 @@ export const constants: typeof import('node:fs').constants & {
   RESOLVE_BENEATH: number;
   RESOLVE_IN_ROOT: number;
   RESOLVE_CACHED: number;
+  COPYFILE_FICLONE: number;
+  COPYFILE_FICLONE_FORCE: number;
+  O_DIRECT: number;
 };
 export const F_OK: number;
 export const R_OK: number;

@@ -93,6 +93,17 @@ static_assert(
     "DirectSlotTable must be non-copyable and non-movable"
 );
 
+static inline char* AllocStagingBuffer(size_t size, bool force_aligned = false) noexcept {
+    if (size == 0) return nullptr;
+    if (force_aligned || (size >= 512 && (size & 511U) == 0)) {
+        void* ptr = nullptr;
+        if (posix_memalign(&ptr, 4096, size) == 0 && ptr != nullptr) {
+            return static_cast<char*>(ptr);
+        }
+    }
+    return static_cast<char*>(std::malloc(size));
+}
+
 struct OptimisticBufferPool {
     std::vector<char*> buffers;
     size_t pooled_size = 0;

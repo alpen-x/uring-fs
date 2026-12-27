@@ -43,6 +43,9 @@ describe('v1.7.0 WRITE_FIXED, O_DIRECT & FICLONE features', () => {
       assert.ok(sym in uringFs, `Missing CJS export: ${sym}`);
       assert.ok(sym in esm, `Missing ESM export: ${sym}`);
     }
+    assert.equal(uringFs.constants.O_DIRECT, uringFs.O_DIRECT);
+    assert.equal(uringFs.constants.COPYFILE_FICLONE, uringFs.COPYFILE_FICLONE);
+    assert.equal(uringFs.constants.COPYFILE_FICLONE_FORCE, uringFs.COPYFILE_FICLONE_FORCE);
 
     assert.throws(() => uringFs.configure({ fixedWriteMaxBytes: 'bad' }), TypeError);
     assert.throws(() => uringFs.configure({ fixedWriteMaxBytes: -1 }), RangeError);
@@ -129,6 +132,36 @@ describe('v1.7.0 WRITE_FIXED, O_DIRECT & FICLONE features', () => {
       l2.release();
     }
     assert.equal(uringFs.getRingStatus().fixedBuffersInUse, 0);
+
+    // Mid-flight AbortSignal cancellation defers slot release until raw kernel op settles
+    assert.equal(uringFs.getRingStatus().fixedBuffersInUse, 0);
+    const ac1 = new AbortController();
+    const lAbort1 = await uringFs.acquireWriteView(4096);
+    lAbort1.buffer.fill(0x5a);
+    const pAbort1 = uringFs.writeView(path.join(tmpDir, 'abort-wv.bin'), lAbort1, { signal: ac1.signal, autoRelease: true });
+    ac1.abort();
+    lAbort1.release();
+    await assert.rejects(() => pAbort1, { name: 'AbortError' });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(lAbort1.released, true);
+    assert.equal(uringFs.getRingStatus().fixedBuffersInUse, 0);
+
+    const ac2 = new AbortController();
+    const fhAbort = await uringFs.open(path.join(tmpDir, 'abort-fh-wv.bin'), 'w+');
+    const lAbort2 = await uringFs.acquireWriteView(4096);
+    try {
+      lAbort2.buffer.fill(0x5b);
+      const pAbort2 = fhAbort.writeViewAt(lAbort2, 0, { signal: ac2.signal, autoRelease: true });
+      ac2.abort();
+      lAbort2.release();
+      await assert.rejects(() => pAbort2, { name: 'AbortError' });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(lAbort2.released, true);
+    } finally {
+      lAbort2.release();
+      await fhAbort.close();
+    }
+    assert.equal(uringFs.getRingStatus().fixedBuffersInUse, 0);
   });
 
   it('4. Fallback parity (worker, fs, CustomProvider) for acquireWriteView, writeView & fh.writeViewAt', async () => {
@@ -197,22 +230,27 @@ describe('v1.7.0 WRITE_FIXED, O_DIRECT & FICLONE features', () => {
     assert.equal(aligned.length, 4096);
     aligned.fill(0x6c);
 
-    // open({ direct }) validation + real aligned I/O (note: tmpfs may reject O_DIRECT with EINVAL, which is valid kernel behavior)
+    // open({ direct }) validation + real 8192-byte aligned I/O (exercises non-fixed-buffer O_DIRECT staging!)
     await assert.rejects(() => uringFs.open(path.join(tmpDir, 'bad-direct'), 'r', 0o666, { direct: 'yes' }), TypeError);
     const directPath = path.join(tmpDir, 'direct.bin');
+    let fhDirect = null;
     try {
-      const fhDirect = await uringFs.open(directPath, 'w+', 0o666, { direct: true });
+      fhDirect = await uringFs.open(directPath, 'w+', 0o666, { direct: true });
+    } catch (err) {
+      assert.ok(['EINVAL', 'EOPNOTSUPP', 'ENOTSUP'].includes(err.code), `Unexpected O_DIRECT open error: ${err.code}`);
+    }
+    if (fhDirect) {
+      const aligned8k = uringFs.allocAlignedBuffer(8192, 4096);
+      aligned8k.fill(0x6c);
       try {
-        await fhDirect.write(aligned, 0, 4096, 0);
-        const readAligned = uringFs.allocAlignedBuffer(4096, 4096);
-        const res = await fhDirect.read(readAligned, 0, 4096, 0);
-        assert.equal(res.bytesRead, 4096);
-        assert.deepEqual(readAligned, aligned);
+        await fhDirect.write(aligned8k, 0, 8192, 0);
+        const readAligned8k = uringFs.allocAlignedBuffer(8192, 4096);
+        const res = await fhDirect.read(readAligned8k, 0, 8192, 0);
+        assert.equal(res.bytesRead, 8192);
+        assert.deepEqual(readAligned8k, aligned8k);
       } finally {
         await fhDirect.close();
       }
-    } catch (err) {
-      assert.ok(['EINVAL', 'EOPNOTSUPP', 'ENOTSUP'].includes(err.code), `Unexpected O_DIRECT error: ${err.code}`);
     }
 
     // COPYFILE_FICLONE falls back seamlessly to splice/copy on ext4/tmpfs

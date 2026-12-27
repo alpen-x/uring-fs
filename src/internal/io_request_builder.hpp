@@ -73,7 +73,7 @@ static inline bool BindHandleRwBuffer(
     }
     char* staged = nullptr;
     if (ioLen > 0) {
-        staged = static_cast<char*>(std::malloc(ioLen));
+        staged = AllocStagingBuffer(ioLen, (req->open_flags & O_DIRECT) != 0);
         if (!staged) {
             Napi::Error err = Napi::Error::New(env, "Out of memory staging handle I/O buffer");
             err.Set("code", Napi::String::New(env, "ENOMEM"));
@@ -251,7 +251,7 @@ public:
             if (TryBindOpportunisticFixedWrite(req_->ctx, req_->env, req_.get(), view_ptr, view_len)) {
                 return true;
             }
-            char* staged = static_cast<char*>(std::malloc(view_len));
+            char* staged = AllocStagingBuffer(view_len, (req_->open_flags & O_DIRECT) != 0);
             if (!staged) {
                 Napi::Error err = Napi::Error::New(req_->env, "Out of memory staging write buffer");
                 err.Set("code", Napi::String::New(req_->env, "ENOMEM"));
