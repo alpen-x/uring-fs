@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `COPYFILE_FICLONE` and `COPYFILE_FICLONE_FORCE` constants and `ioctl(..., FICLONE, ...)` fast-path inside `copyFile` (`src/internal/completions_copy.hpp`) with seamless `IORING_OP_SPLICE` fallback when unsupported.
 
 ### Changed
+- **Gold-Standard Dual-Package & Supply-Chain Packaging:**
+  - Added TypeScript `nodenext` ESM declarations (`index.d.mts`) with condition-nested `exports` (`import.types`, `require.types`), `./package.json` subpath export, `"sideEffects": false`, `publishConfig.provenance: true`, `funding`, `SECURITY.md`, and `.github/FUNDING.yml` (enforced by `scripts/lint.js`).
 - **Node.js & Active Linux LTS Baseline:**
   - Raised `engines.node` to `>=22.0.0` (dropping EOL Node 18 and 20) and added `Node 26.x` Active LTS to CI (`['22.x', '24.x', '26.x']`), keeping prebuilds targeted at active Linux LTS (`>= 6.1`, `ubuntu-24.04` / `glibc 2.39`).
 

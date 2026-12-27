@@ -7,19 +7,29 @@
   "types": "index.d.ts",
   "exports": {
     ".": {
-      "types": "./index.d.ts",
-      "import": "./index.mjs",
-      "require": "./index.js"
-    }
+      "import": {
+        "types": "./index.d.mts",
+        "default": "./index.mjs"
+      },
+      "require": {
+        "types": "./index.d.ts",
+        "default": "./index.js"
+      },
+      "default": "./index.js"
+    },
+    "./package.json": "./package.json"
   },
+  "sideEffects": false,
   "files": [
     "index.js",
     "index.mjs",
     "index.d.ts",
+    "index.d.mts",
     "lib/",
     "binding.gyp",
     "src/",
     "CHANGELOG.md",
+    "SECURITY.md",
     "prebuilds/",
     "scripts/install.js",
     "scripts/prebuild.js"
@@ -63,6 +73,14 @@
   ],
   "author": "Alberto Pena <alpenx.dev@gmail.com> (https://github.com/alpen-x)",
   "license": "MIT",
+  "funding": {
+    "type": "github",
+    "url": "https://github.com/sponsors/alpen-x"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
   "engines": {
     "node": ">=22.0.0"
   },

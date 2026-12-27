@@ -324,6 +324,19 @@ configure({ fallback: false });
 
 ---
 
+## AlpenX Ecosystem & Commercial Engineering
+
+`uring-fs` powers the broader **AlpenX** open-source systems suite:
+- **`uring-doctor`** — Zero-config kernel, Seccomp, and container readiness CLI (`npx uring-doctor`) + Docker/K8s manifest generator.
+- **`@alpenx/mcp-fs` & `@alpenx/agentbox`** — Sandboxed MCP filesystem server and copy-on-write rollback engine for AI coding agents.
+- **`@alpenx/chronicle`** — Ring-buffered flight recorder that cuts observability/APM log volume by 90%+ with `<1 ms` anomaly dumps.
+- **`@alpenx/cas` & `@alpenx/lsm`** — Content-addressable storage (`FICLONE` CoW snapshots) and larger-than-RAM LSM storage engine.
+- **`safetensors-uring`** — Zero-copy `.safetensors` / GGUF tensor loader and LoRA slicer for Node.js AI inference gateways.
+
+**Need help in production?** Available for Node.js/Linux tail-latency audits, cloud & APM cost-reduction sprints, AI agent sandboxing, and custom systems consulting. Reach out at **alpenx.dev@gmail.com** or support development via [GitHub Sponsors](https://github.com/sponsors/alpen-x).
+
+---
+
 ## License
 
 MIT

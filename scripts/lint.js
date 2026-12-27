@@ -130,6 +130,28 @@ async function main() {
   if (!publishYmlSrc.includes('npm publish --provenance --access public || npm stage publish --provenance --access public')) {
     fail('.github/workflows/publish.yml is missing "|| npm stage publish --provenance --access public" OIDC fallback');
   }
+  const [hasDtsMts, hasSecurityMd] = await Promise.all([
+    uringFs.exists(path.join(rootDir, 'index.d.mts')),
+    uringFs.exists(path.join(rootDir, 'SECURITY.md')),
+  ]);
+  if (!hasDtsMts) fail('Missing index.d.mts for TypeScript nodenext ESM resolution');
+  if (!hasSecurityMd) fail('Missing SECURITY.md');
+  if (pkg.sideEffects !== false) fail('package.json must set "sideEffects": false');
+  if (pkg.exports?.['.']?.import?.types !== './index.d.mts') {
+    fail('package.json exports["."].import.types must be "./index.d.mts"');
+  }
+  if (pkg.exports?.['.']?.require?.types !== './index.d.ts') {
+    fail('package.json exports["."].require.types must be "./index.d.ts"');
+  }
+  if (pkg.exports?.['./package.json'] !== './package.json') {
+    fail('package.json exports["./package.json"] must be "./package.json"');
+  }
+  if (pkg.publishConfig?.provenance !== true) {
+    fail('package.json publishConfig.provenance must be true');
+  }
+  if (!pkg.funding?.url) {
+    fail('package.json is missing funding.url');
+  }
 
   // 4. C++ Warning & Static Check (g++ -Werror)
   if (process.platform === 'linux') {
