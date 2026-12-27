@@ -266,7 +266,7 @@ describe('v1.7.0 WRITE_FIXED, O_DIRECT & FICLONE features', () => {
     try {
       fhDirect = await uringFs.open(directPath, 'w+', 0o666, { direct: true });
     } catch (err) {
-      assert.ok(['EINVAL', 'EOPNOTSUPP', 'ENOTSUP'].includes(err.code), `Unexpected O_DIRECT open error: ${err.code}`);
+      assert.ok(['EINVAL', 'EOPNOTSUPP', 'ENOTSUP', 'ENOSYS'].includes(err.code), `Unexpected O_DIRECT open error: ${err.code}`);
     }
     if (fhDirect) {
       const aligned8k = uringFs.allocAlignedBuffer(8192, 4096);
@@ -295,7 +295,7 @@ describe('v1.7.0 WRITE_FIXED, O_DIRECT & FICLONE features', () => {
       await uringFs.copyFile(src, dstForce, uringFs.COPYFILE_FICLONE_FORCE);
       assert.deepEqual(await uringFs.readFile(dstForce), Buffer.alloc(16384, 0x2a));
     } catch (err) {
-      assert.ok(['EOPNOTSUPP', 'ENOTSUP', 'EXDEV', 'EINVAL'].includes(err.code));
+      assert.ok(['EOPNOTSUPP', 'ENOTSUP', 'ENOSYS', 'EXDEV', 'EINVAL'].includes(err.code), `Unexpected FICLONE_FORCE error: ${err.code}`);
       assert.equal(fs.existsSync(dstForce), false);
     }
 

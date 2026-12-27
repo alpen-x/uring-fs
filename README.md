@@ -1,6 +1,6 @@
 # `uring-fs` (`io_uring` File System for Node.js)
 
-**True asynchronous filesystem I/O for Node.js on Linux powered by `io_uring` — with zero `libuv` thread-pool contention, 99% syscall reduction via Tick Auto-Batching, in-kernel zero-copy `splice`, and a 3-Tier Pluggable Fallback System.**
+**True asynchronous filesystem I/O for Node.js on Linux powered by `io_uring` — with zero `libuv` thread-pool contention, 99% syscall reduction via Tick Auto-Batching, registered zero-copy `READ_FIXED`/`WRITE_FIXED` DMA leases, `O_DIRECT` aligned I/O, `FICLONE` CoW reflinks, in-kernel `splice`, and a 3-Tier Pluggable Fallback System.**
 
 ---
 
@@ -11,7 +11,7 @@ In Node.js, network I/O is non-blocking via `epoll`, but regular file I/O (`node
 When a server performs CPU-bound thread-pool work (such as password hashing, TLS/crypto, or Gzip/Brotli compression), `fs.promises.readFile` stalls in the queue waiting for a worker thread.
 
 **`uring-fs`** solves this by:
-1. **100% Asynchronous Kernel State Machine:** Executes `openat`, `openat2`, `statx`, `read`, `read_fixed`, `write`, `ftruncate`, `splice`, `fsync`, `renameat`, `symlinkat`, `linkat`, `mkdirat`, `unlinkat`, `async_cancel`, and `close` entirely inside the Linux kernel's `io_uring` submission/completion rings (`SQ`/`CQ`), using **zero `libuv` worker threads**.
+1. **100% Asynchronous Kernel State Machine:** Executes `openat`, `openat2`, `statx`, `read`, `read_fixed`, `write`, `write_fixed`, `ftruncate`, `splice`, `fsync`, `renameat`, `symlinkat`, `linkat`, `mkdirat`, `unlinkat`, `async_cancel`, and `close` entirely inside the Linux kernel's `io_uring` submission/completion rings (`SQ`/`CQ`), using **zero `libuv` worker threads**.
 2. **Direct File Descriptors (`io_uring_register_files_sparse`) & Kernel Operation Chaining (`IOSQE_IO_LINK`):**
    - Registers a 1,024-slot in-kernel Direct File Descriptor table (`IOSQE_FIXED_FILE`), completely bypassing the POSIX process file descriptor table (`/proc/self/fd`) and eliminating kernel `files_struct` lock contention.
    - Chains multi-step lifecycles (`OPENAT_DIRECT` ➔ `WRITE` [➔ `FSYNC`] ➔ `CLOSE_DIRECT`, and linked `READ` pipelines) inside the kernel via `IOSQE_IO_LINK` in a single submission without returning to user space between steps.
@@ -20,9 +20,11 @@ When a server performs CPU-bound thread-pool work (such as password hashing, TLS
    - Configurable globally (`configure({ optimisticReadSize })` / `setOptimisticReadSize(bytes)`) or per-call (`readFile(path, { optimisticReadSize })`).
 4. **Tick Auto-Batching (`uv_prepare_t` + `uv_check_t`):** Automatically batches concurrent file operations issued in the same Event Loop tick into a single `io_uring_enter` syscall (saving up to **99.8% of syscalls**).
 5. **Modern Kernel Optimizations (`SINGLE_ISSUER` + `COOP_TASKRUN`):** Automatically enables `IORING_SETUP_SINGLE_ISSUER` and `IORING_SETUP_COOP_TASKRUN` on Linux 6.0+ (with graceful fallback on older kernels) to eliminate kernel submission spinlocks and inter-processor interrupts (IPIs).
-6. **Zero-Copy V8 Buffer Handoff & In-Kernel `splice` Copy:**
+6. **Zero-Copy Fixed-Buffer DMA Leases, `O_DIRECT`, `FICLONE` & In-Kernel `splice`:**
    - `readFile` uses a hot pre-faulted buffer pool for small reads and zero-copy V8 external buffer handoff for large reads.
-   - `copyFile` uses `io_uring_prep_splice` (`IORING_OP_SPLICE`) to move bytes directly between file descriptors inside the Linux kernel page cache with **zero user-space memory allocation**.
+   - `readView`/`readViewAt` (`IORING_OP_READ_FIXED`) and `acquireWriteView`/`writeView`/`writeViewAt` (`IORING_OP_WRITE_FIXED`) share a registered `SharedArrayBuffer` fixed-buffer arena with mid-flight `AbortSignal` DMA-safe deferral.
+   - `allocAlignedBuffer` (`posix_memalign` / `WebAssembly.Memory` fallback) pairs with `open(..., { direct: true })` (`O_DIRECT`) for direct block/NVMe I/O without double-buffering.
+   - `copyFile` supports `COPYFILE_FICLONE` / `COPYFILE_FICLONE_FORCE` (`ioctl(FICLONE)` CoW reflinks on Btrfs/XFS) and zero-copy `io_uring_prep_splice` (`IORING_OP_SPLICE`) fallback.
 7. **CVE-2024-22017 Credential Guard:** Verifies `geteuid()` / `getegid()` on every native operation (no per-tick cache) and automatically resets the ring if process privileges change.
 8. **3-Tier Pluggable Fallback System:** Works everywhere (macOS, Windows, restricted Docker) with your choice of:
    - `'fs'` (default): `node:fs/promises`
@@ -68,6 +70,15 @@ When a server performs CPU-bound thread-pool work (such as password hashing, TLS
 | **`rm({ recursive: true })` (`2,000` files / `20` subdirs)** (4-shard `SYS_getdents64` + `UNLINKAT`) | `13.66 ms` | **`4.81 ms`** | **2.84x faster** *(0% `libuv` use)* |
 | **Kernel `IORING_OP_ASYNC_CANCEL`** (blocked FIFO `fh.readAt` -> `ac.abort()`) | N/A | **`0.30 ms`** | **Sub-ms drain, 0 leaks** |
 | **`uring-cas` `snapshotTree()` (`1,000 × 1 KB`, tiered arena)** | `75.22 ms` *(v1.4)* | **`11.46 ms`** | **6.56x faster** |
+
+### `v1.6.0–v1.7.0` Zero-Copy Registered Fixed Buffers (`READ_FIXED` / `WRITE_FIXED`), `O_DIRECT` & `FICLONE`
+
+| Workload | Baseline | `uring-fs v1.7.0` | Speedup / Outcome |
+| :--- | :---: | :---: | :---: |
+| **`64 KB` 64-way positional writes** (`fh.writeViewAt` / `IORING_OP_WRITE_FIXED`) | `2.60 GB/s` | **`10.15 GB/s`** | **3.90× faster** *(zero per-op pinning)* |
+| **`4 KB` positional writes** (opportunistic `fixedWriteMaxBytes`) | `341k ops/s` | **`460k ops/s`** | **1.35× faster** |
+| **Registered fixed-buffer reads** (`readView` / `fh.readViewAt`) | `1`-copy V8 buffer | **Zero-copy `SharedArrayBuffer` lease** | `[Symbol.dispose]` + deferred DMA release |
+| **Direct I/O & CoW reflinks** (`open({ direct: true })`, `COPYFILE_FICLONE`) | `malloc` / buffered copy | **4 KB-aligned `O_DIRECT` + `ioctl(FICLONE)`** | Safe `SPLICE` fallback on ext4/tmpfs |
 
 > **Batch APIs & Trade-offs (`readFiles` / `writeFiles`):**
 > - Use `readFiles(paths, options?)` and `writeFiles(entries, options?)` for explicit multi-file workloads (e.g., asset loaders, CAS, dataset shards).
@@ -230,12 +241,25 @@ await readFile('/srv/workspace/large.bin', { signal: ac.signal }).catch(() => {}
 await rm('/srv/workspace/tmp-dir', { recursive: true, force: true });
 
 // 9. v1.6.0 Zero-Copy Registered Fixed Buffers (IORING_REGISTER_BUFFERS + READ_FIXED):
-configure({ fixedBuffers: 'lazy', fixedBufferSlots: 64, fixedReadMaxBytes: 4096 });
+import { readView, acquireWriteView, writeView, allocAlignedBuffer, COPYFILE_FICLONE } from 'uring-fs';
+configure({ fixedBuffers: 'lazy', fixedBufferSlots: 64, fixedReadMaxBytes: 4096, fixedWriteMaxBytes: 4096 });
 {
   using lease = await readView('/srv/workspace/data.bin', { offset: 0, length: 4096 });
   // lease.zeroCopy === true on Linux io_uring; lease.view / lease.buffer point into a non-detachable SharedArrayBuffer arena
   console.log(lease.bytesRead, lease.zeroCopy);
 } // automatically calls lease[Symbol.dispose]() -> lease.release()
+
+// 10. v1.7.0 Zero-Copy Fixed Writes (WRITE_FIXED), O_DIRECT Aligned I/O & FICLONE Reflinks:
+{
+  using wLease = await acquireWriteView(4096);
+  wLease.buffer.fill(0x42);
+  await writeView('/srv/workspace/out.bin', wLease, { flush: true }); // or fh.writeViewAt(wLease, 0)
+}
+const aligned = allocAlignedBuffer(8192, 4096); // posix_memalign (native/stub) or WebAssembly.Memory (fallback)
+aligned.fill(0x6c);
+await using directFh = await open('/srv/workspace/direct.bin', 'w+', 0o666, { direct: true });
+await directFh.write(aligned, 0, 8192, 0);
+await copyFile('/srv/workspace/out.bin', '/srv/workspace/out-clone.bin', COPYFILE_FICLONE);
 ```
 
 ---
@@ -257,7 +281,7 @@ configure({ fixedBuffers: 'lazy', fixedBufferSlots: 64, fixedReadMaxBytes: 4096 
 | `readAt(path, offset, length, options?)` | `OPENAT_DIRECT` ➔ `READ` ➔ `CLOSE_DIRECT` *(`IOSQE_IO_HARDLINK`)* | Reads exact file slice at byte offset without thread pool or file table overhead |
 | `writeFile(path, data, options?)` | `OPENAT_DIRECT` ➔ `WRITE` (➔ `FSYNC`) ➔ `CLOSE_DIRECT` *(`IOSQE_IO_LINK`)* | Writes `string`, `Buffer`, or `Uint8Array` in a single linked kernel chain |
 | `appendFile(path, data, options?)` | `OPENAT_DIRECT(O_APPEND)` ➔ `WRITE` ➔ `CLOSE_DIRECT` *(`IOSQE_IO_LINK`)* | Appends data atomically at end of file |
-| `copyFile(src, dest, mode?)` | `OPENAT` ➔ `STATX` ➔ `SPLICE` ➔ `CLOSE` | Zero-copy kernel-to-kernel copy via `io_uring_prep_splice` |
+| `copyFile(src, dest, mode?)` | `ioctl(FICLONE)` + `OPENAT` ➔ `STATX` ➔ `SPLICE` ➔ `CLOSE` | CoW reflink (`COPYFILE_FICLONE` / `COPYFILE_FICLONE_FORCE`) with zero-copy `splice` fallback |
 | `stat(path, options?)` | `STATX` (`0`) | Retrieves `UringStats` (follows symlinks) |
 | `lstat(path, options?)` | `STATX` (`AT_SYMLINK_NOFOLLOW`) | Retrieves `UringStats` without following symlinks |
 | `access(path, mode?, options?)` | `STATX` *(1-SQE)* | Checks file existence (`F_OK`) and permissions (`R_OK`, `W_OK`, `X_OK`) without opening an FD |
@@ -278,13 +302,13 @@ configure({ fixedBuffers: 'lazy', fixedBufferSlots: 64, fixedReadMaxBytes: 4096 
 | `readdir(path, options?)` | 4-Shard `SYS_getdents64` + `STATX` | Lists directory entries (`{ withFileTypes, recursive, stat, bigint, encoding: 'buffer' }`) |
 | `truncate`, `readlink`, `realpath`, `chmod`, `chown`, `lchown`, `utimes`, `lutimes`, `mkdtemp` | Off-`libuv` Shard Pool *(+ 1-SQE `FTRUNCATE` on `fh.truncate()` for Linux 6.9+)* | Full `node:fs/promises` POSIX surface isolated from `libuv`'s 4-thread pool |
 | `rm(path, options?)` | 4-Shard `SYS_getdents64` + Batched `UNLINKAT` | Removes files/trees (`{ recursive, force, maxRetries, retryDelay }`) without symlink traversal |
-| `readView(path, opts?)` / `fh.readViewAt(off, len?, opts?)` | `READ_FIXED` *(Registered SAB)* | Zero-copy `64 KB` fixed-buffer lease (`[Symbol.dispose]`, `UringBufferLease`) |
 | `acquireWriteView(len?)` / `writeView(path, lease, opts?)` / `fh.writeViewAt(lease, off?, opts?)` | `WRITE_FIXED` *(Registered SAB)* | Zero-copy `64 KB` write lease (`UringWriteLease`, **3.90× faster** at `64 KB`) with DMA-safe deferred `release()` |
-| `allocAlignedBuffer(size, align?)` / `open(..., { direct: true })` | `posix_memalign` + `O_DIRECT` | Page/sector-aligned buffers for Direct I/O and raw block devices (`/dev/nvme*`) |
+| `UringWriteLease` | *(Class)* | Disposable write lease (`view`, `buffer`, `byteLength`, `capacity`, `zeroCopy`, `inFlight`, `release()`, `[Symbol.dispose]()`) |
+| `allocAlignedBuffer(size, align?)` / `open(..., { direct: true })` | `posix_memalign` + `O_DIRECT` | Page/sector-aligned buffers (`WebAssembly.Memory` fallback) for Direct I/O and raw block devices |
 | `copyFile(src, dest, COPYFILE_FICLONE)` | `ioctl(FICLONE)` + `SPLICE` | Instant `O(1)` CoW reflink on Btrfs/XFS with transparent `IORING_OP_SPLICE` fallback |
 | `setOptimisticReadSize(bytes)` | *(Configuration)* | Sets default optimistic read buffer size in bytes (`0` disables) |
 
-> **Node.js & Linux LTS Compatibility (`v1.7.0`):** `uring-fs` compiles against stable `NAPI_VERSION=8` (`engines.node >= 22.0.0`), while CI tests active LTS releases (`Node 22.x`, `24.x`, and `26.x`) on Linux `io_uring` and `macOS`/`Linux` stub fallbacks. Prebuilt `glibc` binaries target active Linux LTS `>= 6.1` (`ubuntu-24.04` / `glibc 2.39`), with automatic `node-gyp` source-build compatibility for vendor-backported `5.10`/`5.15` enterprise hosts. Every `v1.7.0` build enforces `89/89` CJS/ESM/TS export parity, `45` C++ files `<= 353` lines (`-Werror`), `25` `lib/*.js` modules `<= 341` lines, **100** tests (`96.05%` lines / `91.21%` branches / `92.57%` functions coverage), Full RELRO (`BIND_NOW`), and static `liburing.a` linkage.
+> **Node.js & Linux LTS Compatibility (`v1.7.0`):** `uring-fs` compiles against stable `NAPI_VERSION=8` (`engines.node >= 22.0.0`), while CI tests active LTS releases (`Node 22.x`, `24.x`, and `26.x`) on Linux `io_uring` and `macOS`/`Linux` stub fallbacks. Prebuilt `glibc` binaries target active Linux LTS `>= 6.1` (`ubuntu-24.04` / `glibc 2.39`), with automatic `node-gyp` source-build compatibility for vendor-backported `5.10`/`5.15` enterprise hosts. Every `v1.7.0` build enforces `89/89` CJS/ESM/TS export parity (with `index.d.mts` for TypeScript `nodenext`, `sideEffects: false`, and npm `--provenance`), `45` C++ files `<= 353` lines (`-Werror`), `26` `lib/*.js` modules `<= 346` lines, **100** tests (`96.08%` lines / `91.11%` branches / `92.68%` functions coverage), Full RELRO (`BIND_NOW`), and static `liburing.a` linkage.
 
 ---
 
@@ -303,8 +327,8 @@ setOptimisticReadSize(65536);              // 64 KB
 // Or override per readFile call:
 const data = await readFile('medium-asset.bin', { optimisticReadSize: 262144 });
 
-// Tune Registered Fixed Buffers (default: 'lazy', 64 slots x 64 KB, opportunistic READ_FIXED <= 4096 B)
-configure({ fixedBuffers: 'eager', fixedBufferSlots: 64, fixedReadMaxBytes: 4096 });
+// Tune Registered Fixed Buffers (default: 'lazy', 64 slots x 64 KB, opportunistic READ_FIXED/WRITE_FIXED <= 4096 B)
+configure({ fixedBuffers: 'eager', fixedBufferSlots: 64, fixedReadMaxBytes: 4096, fixedWriteMaxBytes: 4096 });
 // Disable fixed-buffer registration (defers unregister cleanly if leases are still held)
 configure({ fixedBuffers: false });
 
