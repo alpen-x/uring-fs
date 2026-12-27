@@ -166,4 +166,21 @@ static Napi::Value AllocAlignedBufferUring(const Napi::CallbackInfo& info) {
     });
 }
 
+static Napi::Value IsBufferAlignedUring(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 2 || !info[1].IsNumber()) {
+        return Napi::Boolean::New(env, false);
+    }
+    char* ptr = nullptr;
+    size_t len = 0;
+    if (!ExtractArrayBufferView(info[0], &ptr, &len)) {
+        return Napi::Boolean::New(env, false);
+    }
+    int64_t align_val = info[1].As<Napi::Number>().Int64Value();
+    if (align_val <= 0) {
+        return Napi::Boolean::New(env, false);
+    }
+    return Napi::Boolean::New(env, (reinterpret_cast<uintptr_t>(ptr) % static_cast<uintptr_t>(align_val)) == 0);
+}
+
 #endif // URING_FS_INTERNAL_NAPI_OPS_ZEROCOPY_V17_HPP

@@ -230,6 +230,35 @@ describe('v1.7.0 WRITE_FIXED, O_DIRECT & FICLONE features', () => {
     assert.equal(aligned.length, 4096);
     aligned.fill(0x6c);
 
+    // Hardware-independent pointer alignment check (catches malloc alignment bugs even on 4-byte-DMA NVMe)
+    const rawAddonPath = path.join(__dirname, '..', 'build', 'Release', 'uring_fs.node');
+    const rawAddon = fs.existsSync(rawAddonPath) ? require(rawAddonPath) : null;
+    if (rawAddon && typeof rawAddon.isBufferAligned === 'function') {
+      assert.equal(rawAddon.isBufferAligned(aligned, 4096), true);
+      const b8a = uringFs.allocAlignedBuffer(8192, 4096);
+      const b8b = uringFs.allocAlignedBuffer(8192, 4096);
+      const b64 = uringFs.allocAlignedBuffer(65536, 65536);
+      const bBig = uringFs.allocAlignedBuffer(524288, 4096);
+      assert.equal(rawAddon.isBufferAligned(b8a, 4096), true);
+      assert.equal(rawAddon.isBufferAligned(b8b, 4096), true);
+      assert.equal(rawAddon.isBufferAligned(b64, 65536), true);
+      assert.equal(rawAddon.isBufferAligned(bBig, 4096), true);
+      // Verify pure-JS WebAssembly.Memory fallback alignment under URING_FS_DISABLE_NATIVE=1
+      const { execFileSync } = require('node:child_process');
+      const fbOut = execFileSync(process.execPath, ['-e', `
+        const assert = require('node:assert/strict');
+        const ufs = require(${JSON.stringify(path.join(__dirname, '..'))});
+        const addon = require(${JSON.stringify(rawAddonPath)});
+        for (const [sz, al] of [[4096, 4096], [8192, 4096], [8192, 4096], [65536, 65536], [524288, 4096]]) {
+          const b = ufs.allocAlignedBuffer(sz, al);
+          assert.equal(b.length, sz);
+          assert.equal(addon.isBufferAligned(b, al), true, 'Misaligned fallback buffer ' + sz + '/' + al);
+        }
+        console.log('OK');
+      `], { env: { ...process.env, URING_FS_DISABLE_NATIVE: '1' }, encoding: 'utf8' });
+      assert.equal(fbOut.trim(), 'OK');
+    }
+
     // open({ direct }) validation + real 8192-byte aligned I/O (exercises non-fixed-buffer O_DIRECT staging!)
     await assert.rejects(() => uringFs.open(path.join(tmpDir, 'bad-direct'), 'r', 0o666, { direct: 'yes' }), TypeError);
     const directPath = path.join(tmpDir, 'direct.bin');

@@ -137,6 +137,7 @@ static Napi::Object Init(Napi::Env env, Napi::Object exports) {
         { "writeView", WriteViewUring },
         { "fhWriteViewAt", FhWriteViewAtUring },
         { "allocAlignedBuffer", AllocAlignedBufferUring },
+        { "isBufferAligned", IsBufferAlignedUring },
         { "releaseFixedBufferSlot", ReleaseFixedBufferSlot },
         { "configureFixedBuffers", ConfigureFixedBuffers },
         { "getFixedBufferBackingBuffer", GetFixedBufferBackingBuffer },
