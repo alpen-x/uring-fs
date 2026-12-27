@@ -1,6 +1,11 @@
 #ifndef URING_FS_INTERNAL_COMPLETIONS_COPY_HPP
 #define URING_FS_INTERNAL_COMPLETIONS_COPY_HPP
 
+#include <sys/ioctl.h>
+#include <linux/fs.h>
+#ifndef FICLONE
+#define FICLONE _IOW(0x94, 9, int)
+#endif
 #include "completions_unlinked_read.hpp"
 
 static inline void FailAndCloseCopy(
@@ -61,7 +66,22 @@ static inline void HandleStageOpenDest(
         req->dest_fd = -1;
         req->stage = STAGE_CLOSE;
         ScheduleStage(req);
-    } else if (pipe2(req->pipefd, O_CLOEXEC) == 0) {
+        return;
+    }
+    if ((req->copy_flags & (2 | 4)) != 0) {
+        int clone_ret = ioctl(req->dest_fd, FICLONE, req->fd);
+        if (clone_ret == 0) {
+            FinishCopyToClose(req);
+            return;
+        }
+        if ((req->copy_flags & 4) != 0) {
+            int clone_err = errno;
+            (void)unlink(req->dest_path.c_str());
+            FailAndCloseCopy(req, clone_err, finished_requests);
+            return;
+        }
+    }
+    if (pipe2(req->pipefd, O_CLOEXEC) == 0) {
         if (req->size > 65536) {
             (void)fcntl(req->pipefd[1], F_SETPIPE_SZ, MAX_SPLICE_CHUNK);
         }

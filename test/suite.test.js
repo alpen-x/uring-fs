@@ -3377,6 +3377,7 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
       fixedBufferSlots: stats.fixedBufferSlots,
       fixedBuffersInUse: stats.fixedBuffersInUse,
       fixedReadMaxBytes: stats.fixedReadMaxBytes,
+      fixedWriteMaxBytes: stats.fixedWriteMaxBytes,
     });
 
     const esm = await import('../index.mjs');
@@ -3935,8 +3936,14 @@ describe('uring-fs - Full Test Suite (io_uring + Fallbacks)', () => {
       assert.equal(lateRes[0].status, 'fulfilled');
       assert.equal(lateRes[1].status, 'fulfilled');
       assert.equal(lateRes[2].status, 'fulfilled');
-      assert.equal(lateRes[3].status, 'rejected');
-      assert.ok(lateRes[3].reason.code === 'EINVAL' || lateRes[3].reason instanceof TypeError);
+      if (uringFs.isUringSupported()) {
+        assert.equal(lateRes[3].status, 'rejected');
+        assert.equal(lateRes[3].reason.code, 'EINVAL');
+      } else if (lateRes[3].status === 'rejected') {
+        assert.ok(lateRes[3].reason.code === 'EINVAL' || lateRes[3].reason instanceof TypeError);
+      } else {
+        assert.equal(await uringFs.readFile(detTarget2, 'utf8'), 'late-detach');
+      }
 
       const detU8 = new Uint8Array(new ArrayBuffer(8));
       detU8.buffer.transfer();

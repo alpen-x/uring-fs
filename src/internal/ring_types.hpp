@@ -117,6 +117,7 @@ struct IORequest {
     int direct_slot = -1;
     int fixed_slot = -1;
     uint32_t fixed_lease_id = 0;
+    bool owns_fixed_lease = true;
     bool is_linked_chain = false;
     uint32_t pending_linked_cqes = 0;
     int linked_stage_index = 0;

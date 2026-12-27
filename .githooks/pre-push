@@ -2,3 +2,17 @@
 set -e
 echo "[git pre-push] Running full quality gate (lint + coverage + fallback backends)..."
 npm run check
+
+# Run native & fallback suites on any additional CI Node majors (22/24/26) installed via nvm
+CUR_MAJOR=$(node -p "process.versions.node.split('.')[0]")
+TEST_FILES="test/suite.test.js test/v150_openat2.test.js test/v150_dir_stat.test.js test/v150_posix.test.js test/v150_cancel.test.js test/v160_features.test.js test/v170_features.test.js"
+for major in 22 24 26; do
+  [ "$major" = "$CUR_MAJOR" ] && continue
+  NODE_BIN=$(ls -1 "$HOME/.nvm/versions/node/v${major}."*/bin/node 2>/dev/null | sort -V | tail -n 1 || true)
+  [ -n "$NODE_BIN" ] && [ -x "$NODE_BIN" ] || continue
+  NODE_VER=$("$NODE_BIN" -v)
+  echo "[git pre-push] Verifying native & fallback suites on Node $NODE_VER..."
+  "$NODE_BIN" --test $TEST_FILES
+  URING_FS_DISABLE_NATIVE=1 "$NODE_BIN" --test $TEST_FILES
+  URING_FS_DISABLE_NATIVE=stub "$NODE_BIN" --test $TEST_FILES
+done

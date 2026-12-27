@@ -16,7 +16,7 @@ static inline bool AllocateReadBuffer(IORequest* req) {
         req->buffer_capacity = req->buffer ? ctx->default_optimistic_read_size : 0;
     } else {
         size_t alloc_size = req->size > 0 ? req->size : 1;
-        req->buffer = static_cast<char*>(std::malloc(alloc_size));
+        req->buffer = AllocStagingBuffer(alloc_size);
         req->buffer_capacity = req->buffer ? alloc_size : 0;
     }
     return req->buffer != nullptr;
@@ -56,7 +56,7 @@ inline IORequest::~IORequest() {
     prev_live = nullptr;
     next_live = nullptr;
 
-    if (fixed_slot >= 0 && ctx != nullptr) {
+    if (owns_fixed_lease && fixed_slot >= 0 && ctx != nullptr) {
         ctx->fixed_buffers.ReleaseAndDrainIdle(
             fixed_lease_id, &ctx->ring, ctx->ring_supported, ctx->napi_env_raw
         );

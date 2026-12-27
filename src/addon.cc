@@ -11,6 +11,7 @@
 #include "internal/napi_ops_batch.hpp"
 #include "internal/napi_ops_posix.hpp"
 #include "internal/napi_ops_handle.hpp"
+#include "internal/napi_ops_zerocopy_v17.hpp"
 #include "internal/napi_ops_control.hpp"
 
 static void AsyncCleanupModule(napi_async_cleanup_hook_handle handle, void* arg) {
@@ -109,6 +110,16 @@ static Napi::Object Init(Napi::Env env, Napi::Object exports) {
             ctx->fixed_buffers.fixed_read_max_bytes = static_cast<size_t>(val);
         }
     }
+    const char* env_fixed_write_max = std::getenv("URING_FS_FIXED_WRITE_MAX_BYTES");
+    if (env_fixed_write_max != nullptr) {
+        char* endp = nullptr;
+        long val = std::strtol(env_fixed_write_max, &endp, 10);
+        if (endp != env_fixed_write_max) {
+            if (val < 0) val = 0;
+            if (val > static_cast<long>(FIXED_BUFFER_SLOT_SIZE)) val = static_cast<long>(FIXED_BUFFER_SLOT_SIZE);
+            ctx->fixed_buffers.fixed_write_max_bytes = static_cast<size_t>(val);
+        }
+    }
 
     InitRingRuntime(env, exports, ctx);
 
@@ -122,6 +133,11 @@ static Napi::Object Init(Napi::Env env, Napi::Object exports) {
         { "readAt", ReadAtUring },
         { "readView", ReadViewUring },
         { "fhReadViewAt", FhReadViewAtUring },
+        { "acquireFixedBufferSlot", AcquireFixedBufferSlot },
+        { "writeView", WriteViewUring },
+        { "fhWriteViewAt", FhWriteViewAtUring },
+        { "allocAlignedBuffer", AllocAlignedBufferUring },
+        { "isBufferAligned", IsBufferAlignedUring },
         { "releaseFixedBufferSlot", ReleaseFixedBufferSlot },
         { "configureFixedBuffers", ConfigureFixedBuffers },
         { "getFixedBufferBackingBuffer", GetFixedBufferBackingBuffer },

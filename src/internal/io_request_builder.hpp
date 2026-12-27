@@ -31,6 +31,72 @@ static inline void TryBindOpportunisticFixedRead(RingContext* ctx, Napi::Env env
     }
 }
 
+static inline bool TryBindOpportunisticFixedWrite(
+    RingContext* ctx,
+    Napi::Env env,
+    IORequest* req,
+    const char* src_ptr,
+    size_t len
+) {
+    if (ctx && ctx->ring_supported && len > 0 && len <= ctx->fixed_buffers.fixed_write_max_bytes) {
+        if (ctx->fixed_buffers.mode == FixedBuffersMode::Eager && !ctx->fixed_buffers.registered) {
+            ctx->fixed_buffers.EnsureRegistered(&ctx->ring, env);
+        }
+        if (ctx->fixed_buffers.registered &&
+            ctx->fixed_buffers.Acquire(&req->fixed_slot, &req->fixed_lease_id)) {
+            char* dst = ctx->fixed_buffers.SlotPtr(req->fixed_slot);
+            std::memcpy(dst, src_ptr, len);
+            req->buffer = dst;
+            req->buffer_capacity = FIXED_BUFFER_SLOT_SIZE;
+            req->buffer_is_external = true;
+            req->owns_fixed_lease = true;
+            req->write_ptr = dst;
+            req->size = len;
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline bool BindHandleRwBuffer(
+    Napi::Env env,
+    IORequest* req,
+    const char* targetData,
+    size_t rawOffset,
+    size_t ioLen,
+    bool isWrite,
+    Napi::Value bufVal
+) {
+    if (isWrite && ioLen > 0 &&
+        TryBindOpportunisticFixedWrite(req->ctx, env, req, targetData + rawOffset, ioLen)) {
+        return true;
+    }
+    char* staged = nullptr;
+    if (ioLen > 0) {
+        staged = AllocStagingBuffer(ioLen, (req->open_flags & O_DIRECT) != 0);
+        if (!staged) {
+            Napi::Error err = Napi::Error::New(env, "Out of memory staging handle I/O buffer");
+            err.Set("code", Napi::String::New(env, "ENOMEM"));
+            err.Set("errno", Napi::Number::New(env, -ENOMEM));
+            err.ThrowAsJavaScriptException();
+            return false;
+        }
+        if (isWrite) {
+            std::memcpy(staged, targetData + rawOffset, ioLen);
+        }
+    }
+    req->buffer = staged;
+    req->buffer_capacity = ioLen;
+    req->buffer_is_external = false;
+    if (isWrite) {
+        req->write_ptr = (ioLen > 0) ? staged : "";
+    } else {
+        req->target_view_offset = rawOffset;
+        req->write_buf_ref.Reset(bufVal.As<Napi::Object>(), 1);
+    }
+    return true;
+}
+
 class IORequestBuilder {
 public:
     static IORequestBuilder ForPath(
@@ -182,7 +248,10 @@ public:
             return false;
         }
         if (view_len > 0) {
-            char* staged = static_cast<char*>(std::malloc(view_len));
+            if (TryBindOpportunisticFixedWrite(req_->ctx, req_->env, req_.get(), view_ptr, view_len)) {
+                return true;
+            }
+            char* staged = AllocStagingBuffer(view_len, (req_->open_flags & O_DIRECT) != 0);
             if (!staged) {
                 Napi::Error err = Napi::Error::New(req_->env, "Out of memory staging write buffer");
                 err.Set("code", Napi::String::New(req_->env, "ENOMEM"));

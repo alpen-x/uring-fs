@@ -72,6 +72,7 @@ export interface UringOpenOptions extends UringCommonOptions {
   flag?: string | number;
   flags?: string | number;
   mode?: number | string;
+  direct?: boolean;
 }
 
 export interface ReadvResult<T extends NodeJS.ArrayBufferView[] = NodeJS.ArrayBufferView[]> {
@@ -104,6 +105,29 @@ export class UringBufferLease {
   readonly released: boolean;
   release(): void;
   [Symbol.dispose](): void;
+}
+
+export class UringWriteLease {
+  private constructor();
+  readonly view: Uint8Array;
+  readonly buffer: Buffer;
+  readonly byteLength: number;
+  readonly capacity: number;
+  readonly zeroCopy: boolean;
+  readonly released: boolean;
+  readonly inFlight: boolean;
+  release(): void;
+  [Symbol.dispose](): void;
+}
+
+export interface WriteViewOptions extends UringWriteOptions {
+  length?: number;
+  autoRelease?: boolean;
+}
+
+export interface HandleWriteViewOptions extends UringCommonOptions {
+  length?: number;
+  autoRelease?: boolean;
 }
 
 export interface ReadViewOptions extends UringCommonOptions {
@@ -187,6 +211,12 @@ export class UringFileHandle {
   writeAt(
     buffer: NodeJS.ArrayBufferView | string,
     position?: number | null
+  ): Promise<number>;
+
+  writeViewAt(
+    lease: UringWriteLease,
+    offset?: number,
+    options?: HandleWriteViewOptions | null
   ): Promise<number>;
 
   readv<T extends NodeJS.ArrayBufferView[]>(
@@ -322,6 +352,7 @@ export interface UringFsConfig {
   fixedBuffers?: 'lazy' | 'eager' | 'disabled' | boolean;
   fixedBufferSlots?: number;
   fixedReadMaxBytes?: number;
+  fixedWriteMaxBytes?: number;
 }
 
 export type ConfigureOptions = UringFsConfig;
@@ -357,6 +388,7 @@ export interface RingStats {
   fixedBufferSlots: number;
   fixedBuffersInUse: number;
   fixedReadMaxBytes: number;
+  fixedWriteMaxBytes: number;
 }
 
 export interface RingRestrictionProbe {
@@ -380,6 +412,7 @@ export interface RingStatus {
   fixedBufferSlots: number;
   fixedBuffersInUse: number;
   fixedReadMaxBytes: number;
+  fixedWriteMaxBytes: number;
 }
 
 export class UringStats {
@@ -796,6 +829,16 @@ export function readView(
   options?: ReadViewOptions | null
 ): Promise<UringBufferLease>;
 
+export function acquireWriteView(length?: number): Promise<UringWriteLease>;
+
+export function writeView(
+  path: PathLike,
+  lease: UringWriteLease,
+  options?: WriteViewOptions | null
+): Promise<void>;
+
+export function allocAlignedBuffer(size: number, alignment?: number): Buffer;
+
 export function getRingStats(): RingStats;
 export function probeRingRestriction(): RingRestrictionProbe;
 export function getRingStatus(): RingStatus;
@@ -808,6 +851,7 @@ export function configure(options?: UringFsConfig): {
   fixedBuffers: 'lazy' | 'eager' | 'disabled';
   fixedBufferSlots: number;
   fixedReadMaxBytes: number;
+  fixedWriteMaxBytes: number;
 };
 export function setOptimisticReadSize(bytes: number): number;
 export function closeFallbackWorkers(): Promise<void>;
@@ -976,18 +1020,28 @@ export const constants: typeof import('node:fs').constants & {
   RESOLVE_BENEATH: number;
   RESOLVE_IN_ROOT: number;
   RESOLVE_CACHED: number;
+  COPYFILE_FICLONE: number;
+  COPYFILE_FICLONE_FORCE: number;
+  O_DIRECT: number;
 };
 export const F_OK: number;
 export const R_OK: number;
 export const W_OK: number;
 export const X_OK: number;
 export const COPYFILE_EXCL: number;
+export const COPYFILE_FICLONE: number;
+export const COPYFILE_FICLONE_FORCE: number;
+export const O_DIRECT: number;
 
 declare const _default: {
   open: typeof open;
   UringFileHandle: typeof UringFileHandle;
   UringBufferLease: typeof UringBufferLease;
+  UringWriteLease: typeof UringWriteLease;
   readView: typeof readView;
+  acquireWriteView: typeof acquireWriteView;
+  writeView: typeof writeView;
+  allocAlignedBuffer: typeof allocAlignedBuffer;
   readBatchAt: typeof readBatchAt;
   readv: typeof readv;
   writev: typeof writev;
@@ -1066,6 +1120,9 @@ declare const _default: {
   W_OK: typeof W_OK;
   X_OK: typeof X_OK;
   COPYFILE_EXCL: typeof COPYFILE_EXCL;
+  COPYFILE_FICLONE: typeof COPYFILE_FICLONE;
+  COPYFILE_FICLONE_FORCE: typeof COPYFILE_FICLONE_FORCE;
+  O_DIRECT: typeof O_DIRECT;
 };
 
 export default _default;

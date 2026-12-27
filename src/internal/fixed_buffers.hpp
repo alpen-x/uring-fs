@@ -6,6 +6,7 @@
 static constexpr size_t FIXED_BUFFER_SLOT_SIZE = 65536ULL;
 static constexpr size_t MAX_FIXED_BUFFER_SLOTS = 64ULL;
 static constexpr size_t DEFAULT_FIXED_READ_MAX_BYTES = 4096ULL;
+static constexpr size_t DEFAULT_FIXED_WRITE_MAX_BYTES = 4096ULL;
 
 enum class FixedBuffersMode : uint8_t {
     Disabled = 0,
@@ -17,6 +18,7 @@ struct FixedBufferArena {
     FixedBuffersMode mode = FixedBuffersMode::Lazy;
     size_t requested_slots = MAX_FIXED_BUFFER_SLOTS;
     size_t fixed_read_max_bytes = DEFAULT_FIXED_READ_MAX_BYTES;
+    size_t fixed_write_max_bytes = DEFAULT_FIXED_WRITE_MAX_BYTES;
     bool registered = false;
     bool pending_unregister = false;
     int last_register_errno = 0;
@@ -39,6 +41,12 @@ struct FixedBufferArena {
 
     [[nodiscard]] inline bool AnyInUse() const noexcept {
         return in_use > 0;
+    }
+
+    [[nodiscard]] inline bool ValidateLease(int slot, uint32_t lease_id) const noexcept {
+        return registered && slot >= 0 && static_cast<size_t>(slot) < slot_count &&
+            slot_allocated[slot] &&
+            (((slot_generation[slot] << 8) | static_cast<uint32_t>(slot)) == lease_id);
     }
 
     [[nodiscard]] inline char* SlotPtr(int slot) const noexcept {

@@ -178,7 +178,7 @@ static inline bool PopulateIovecs(Napi::Env env, const Napi::Array& bufs, IORequ
     }
     char* staging = nullptr;
     if (total_len > 0) {
-        staging = static_cast<char*>(std::malloc(total_len));
+        staging = AllocStagingBuffer(total_len, (req->open_flags & O_DIRECT) != 0);
         if (!staging) {
             Napi::Error err = Napi::Error::New(env, "Out of memory staging vectored I/O buffer");
             err.Set("code", Napi::String::New(env, "ENOMEM"));

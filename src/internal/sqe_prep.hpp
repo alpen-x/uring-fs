@@ -90,7 +90,11 @@ static void PrepSqeBody(struct io_uring_sqe* sqe, IORequest* req, RequestStage s
                 ? static_cast<uint64_t>(-1)
                 : (req->file_offset + req->offset);
             int target_fd = (req->op == OP_COPY_FILE) ? req->dest_fd : req->fd;
-            io_uring_prep_write(sqe, target_fd, req->write_ptr + req->offset, chunk, write_offset);
+            if (req->fixed_slot >= 0 && req->op != OP_COPY_FILE) {
+                io_uring_prep_write_fixed(sqe, target_fd, req->write_ptr + req->offset, chunk, write_offset, req->fixed_slot);
+            } else {
+                io_uring_prep_write(sqe, target_fd, req->write_ptr + req->offset, chunk, write_offset);
+            }
             if (req->op != OP_COPY_FILE) {
                 BindSqeTargetDescriptor(sqe, req);
             }

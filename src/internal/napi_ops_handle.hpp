@@ -114,32 +114,11 @@ static inline Napi::Value SubmitFhRw(
     }
     uint64_t file_off = (position >= 0) ? static_cast<uint64_t>(position) : static_cast<uint64_t>(-1);
     size_t io_len = static_cast<size_t>(rawLen);
-    char* staged = nullptr;
-    if (io_len > 0) {
-        staged = static_cast<char*>(std::malloc(io_len));
-        if (!staged) {
-            Napi::Error err = Napi::Error::New(env, "Out of memory staging handle I/O buffer");
-            err.Set("code", Napi::String::New(env, "ENOMEM"));
-            err.Set("errno", Napi::Number::New(env, -ENOMEM));
-            err.ThrowAsJavaScriptException();
-            return env.Null();
-        }
-        if (op == OP_FH_WRITE) {
-            std::memcpy(staged, targetData + static_cast<size_t>(rawOffset), io_len);
-        }
-    }
 
     auto builder = BuildHandle(GetContext(env), env, op, stage, target);
     builder.WithRange(file_off, io_len).WithOpen(open_flags, 0666);
-    IORequest* req = builder.Get();
-    req->buffer = staged;
-    req->buffer_capacity = io_len;
-    req->buffer_is_external = false;
-    if (op == OP_FH_WRITE) {
-        req->write_ptr = (io_len > 0) ? staged : "";
-    } else {
-        req->target_view_offset = static_cast<size_t>(rawOffset);
-        req->write_buf_ref.Reset(info[2].As<Napi::Object>(), 1);
+    if (!BindHandleRwBuffer(env, builder.Get(), targetData, static_cast<size_t>(rawOffset), io_len, op == OP_FH_WRITE, info[2])) {
+        return env.Null();
     }
     return builder.DispatchHandle();
 }
